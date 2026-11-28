@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Deepseek Harness Android</string>
+    <string name="accessibility_service_label">DeepSeek Harness Bridge</string>
+    <string name="accessibility_service_description">Provides best-effort automation and UI observation for DeepSeek Harness Android bridge features.</string>
+    <string name="device_admin_label">DeepSeek Harness 设备能力</string>
+    <string name="device_admin_description">允许 DSH 移动端使用锁屏、相机策略等设备级能力，替代桌面端的系统控制。</string>
+</resources>

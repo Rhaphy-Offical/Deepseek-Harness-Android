@@ -1,0 +1,222 @@
+package ai.deepseek.dsh.android.host
+
+/**
+ * document-start 注入：把原生 SAF 选中的真实目录同步到 DSH 前端的 workspace 实体。
+ *
+ * 背景：前端 `NativeDirectoryFlow.onPicked(path) → adoptDirectory(path) → createWorkspace({path})`
+ * 走 typert 的 `workspace/create`（斜杠端点），由 Worker VFS 的 `WorkspaceRegistry.create`
+ * 处理。VFS 对真实 Android 路径（/storage/...）执行 fs.realpath 会 ENOENT 失败，
+ * 于是 adoptDirectory 的 catch 只弹错误框，前端仍停留在 VFS 默认工作区
+ * （title === 'default-workspace' → 侧栏/顶栏都显示本地化名 "workspace"）。
+ * Kotlin 的 SAF 多工作区（DirectoryPicker）其实已切到新目录，两套状态没联动。
+ *
+ * 修复（在页面侧、不动 Worker bundle / VFS baseline / preset）：
+ * 1. 通过 `window.__DSH_TRANSPORT__` 的属性 setter，在 Worker transport 被赋值时
+ *    立即包住 `fetch`（连接插件 installConnection 会在之后捕获它，晚注入就无效）。
+ * 2. 拦截 `workspace/create`：真实路径时
+ *    - 在 VFS `/dsh/<目录名>` 建一个可见目录，让 VFS `workspace/create` 成功；
+ *      返回的 VFS workspace id 使 `onPick → startSession` 在 VFS 会话表里可解析。
+ *    - 用 VFS `workspace/rename` 把该实体标题持久化为真实目录名，这样
+ *      `workspace/follow` 流后续基线/增量不会再把它退回 "workspace"/"home"。
+ *    - 把 create 响应里的 title/path 改回真实值，立刻反映到 UI。
+ *    - 同源带 token 调 Kotlin `workspace.create`（点号端点）登记/选中真实 SAF 目录，
+ *      确保 device.fs.* 等文件工具继续指向选中的真实目录。
+ *
+ * 只处理 `/storage/`、`/sdcard/` 开头的路径和 `workspace/create` 端点，
+ * 其余 RPC 原样透传，不影响 document-start DirectoryPickerEarlyScript、
+ * fetch 插件桥、多工作区 RPC、OAuth 与悬浮窗会话 tracker。
+ */
+object WorkspaceUiSyncScript {
+    val SCRIPT: String = """
+(function () {
+  if (window.__DSH_WORKSPACE_UI_SYNC__) return;
+  window.__DSH_WORKSPACE_UI_SYNC__ = true;
+  var val;
+  window.__DSH_WORKSPACE_UI_SYNC_LOG__ = [];
+  var LOG = window.__DSH_WORKSPACE_UI_SYNC_LOG__;
+
+  function basename(p) {
+    var s = String(p || '').replace(/\/+$/, '');
+    return s.slice(s.lastIndexOf('/') + 1) || s;
+  }
+  function safeName(s) {
+    return String(s).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60) || 'workspace';
+  }
+  function isReal(p) { return /^\/(storage|sdcard)\//.test(String(p || '')); }
+
+  function wrap(t) {
+    if (!t || typeof t.fetch !== 'function' || t.__dshWsUiSync) return t;
+    t.__dshWsUiSync = true;
+    var orig = t.fetch;
+
+    // VFS (Worker) slash method: through the captured Worker transport.
+    function vfsCall(method, payload) {
+      var msg = { type: 'client-request', rpcId: 'v-' + Math.random(), method: method, payload: payload };
+      return orig.call(t, 'api/' + method, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(msg)
+      }).then(function (r) { return r.json(); });
+    }
+    // Kotlin host dot method: same-origin HTTP with local token.
+    function kotlinCall(method, payload) {
+      var msg = { type: 'client-request', rpcId: 'k-' + Math.random(), method: method, payload: payload };
+      return fetch('/api/' + method, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Dsh-Local-Token': window.__DSH_LOCAL_TOKEN__ || '' },
+        body: JSON.stringify(msg)
+      }).then(function (r) { return r.json(); });
+    }
+    // workspace.create 的 sameOrUnder 会命中第一个祖先（如 Pictures），
+    // 按精确路径重新选中 SAF 刚授权的那个目录，保证文件工具落在它里面。
+    function selectExact(path) {
+      var msg = { type: 'client-request', rpcId: 'se-' + Math.random(), method: 'host.workspace.list', payload: {} };
+      return fetch('/api/host.workspace.list', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Dsh-Local-Token': window.__DSH_LOCAL_TOKEN__ || '' },
+        body: JSON.stringify(msg),
+      }).then(function (r) { return r.json(); }).then(function (j) {
+        var v = j.result && j.result.value;
+        var list = (v && v.workspaces) || [];
+        var hit = list.find(function (w) { return w.path === path; });
+        if (!hit) return null;
+        return kotlinCall('host.workspace.select', { workspaceId: hit.id, id: hit.id });
+      }).catch(function () { return null; });
+    }
+
+    t.fetch = function (input, init) {
+      var url = typeof input === 'string' ? input : (input && input.url);
+      var u = String(url || '');
+      if (u.indexOf('workspace/create') < 0 || !init || typeof init.body !== 'string') {
+        return orig.apply(this, arguments);
+      }
+      var body;
+      try { body = JSON.parse(init.body); } catch (e) { return orig.apply(this, arguments); }
+      var req = body.payload && body.payload.args && body.payload.args.request;
+      var path = req && req.path;
+      if (!isReal(path)) return orig.apply(this, arguments);
+
+      var title = basename(path);
+      var name = safeName(title);
+      var vfsPath = '/dsh/' + name;
+      LOG.push('sync ' + path + ' -> ' + vfsPath);
+
+      return (async function () {
+        var mkdir = await vfsCall('directoryPicker/createDirectory', { args: { path: '/dsh', name: name } });
+        LOG.push('mkdir ' + (mkdir.result && mkdir.result.ok));
+        var patchedBody = JSON.parse(init.body);
+        patchedBody.payload.args.request.path = vfsPath;
+        var init2 = {};
+        for (var k in init) init2[k] = init[k];
+        init2.body = JSON.stringify(patchedBody);
+
+        var resp = await orig.call(t, input, init2);
+        var text = await resp.text();
+        var out;
+        try { out = JSON.parse(text); }
+        catch (e) { out = { type: 'server-response', rpcId: body.rpcId, result: { ok: false, error: { message: 'bad create response' } } }; }
+        var w = out.result && out.result.value && out.result.value.workspace;
+        if (w) {
+          var rn = await vfsCall('workspace/rename', { args: { request: { workspaceId: w.workspaceId, title: title } } });
+          LOG.push('rename ' + (rn.result && rn.result.ok));
+          w.title = title;
+          w.path = path;
+        }
+        var kr = await kotlinCall('workspace.create', { path: path });
+        LOG.push('kotlin ' + (kr.result && kr.result.ok));
+        var sel = await selectExact(path);
+        LOG.push('select ' + (sel && sel.result && sel.result.ok));
+        LOG.push('done ' + (w && w.workspaceId));
+        return new Response(JSON.stringify(out), { status: 200, headers: { 'content-type': 'application/json' } });
+      })();
+    };
+    return t;
+  }
+
+  Object.defineProperty(window, '__DSH_TRANSPORT__', {
+    configurable: true,
+    get: function () { return val; },
+    set: function (t) { val = wrap(t); }
+  });
+})();
+
+/**
+ * 侧栏「添加工作区」(+) 入口：当前 build 的 workspace.picker.directoryFlow slot 被
+ * VFS 浏览器插件占用，点击后弹出的是 VFS 目录浏览器而不是系统 SAF。这里在捕获阶段
+ * 拦下该按钮点击，改走 __DSH_DIRECTORY_PICKER__.pick()（→ directory.pick → 系统 SAF），
+ * 再把结果喂给前端已暴露的 createWorkspace/startSession，复用上面已验证的同步链路。
+ * 其它按钮、其它点击一律不拦；原生 picker 不可用时原样放行。
+ */
+(function () {
+  if (window.__DSH_NATIVE_PICK_ENTRY__) return;
+  window.__DSH_NATIVE_PICK_ENTRY__ = true;
+  var LOG = window.__DSH_NATIVE_PICK_ENTRY_LOG__ = [];
+
+  function isAdd(el) {
+    var a = el && el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || '');
+    return /添加工作区|add workspace/i.test(String(a));
+  }
+  // Kotlin 端 SAF 授权完成后，host.workspace.list.path 是权威的当前真实目录。
+  function currentPath() {
+    var msg = { type: 'client-request', rpcId: 'cp-' + Math.random(), method: 'host.workspace.list', payload: {} };
+    return fetch('/api/host.workspace.list', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-Dsh-Local-Token': window.__DSH_LOCAL_TOKEN__ || '' },
+      body: JSON.stringify(msg),
+    }).then(function (r) { return r.json(); })
+      .then(function (j) { return j.result && j.result.value && j.result.value.path; })
+      .catch(function () { return null; });
+  }
+  function waitChange(before, tries) {
+    return currentPath().then(function (after) {
+      LOG.push('poll ' + after);
+      if (after && after !== before) return after;
+      if (tries <= 0) return null;
+      return new Promise(function (res) { setTimeout(res, 500); })
+        .then(function () { return waitChange(before, tries - 1); });
+    });
+  }
+  function appFns() {
+    var el = Array.from(document.querySelectorAll('*')).find(function (e) {
+      return Object.keys(e).some(function (k) { return k.indexOf('__reactFiber$') === 0; });
+    });
+    if (!el) return null;
+    var key = Object.keys(el).find(function (k) { return k.indexOf('__reactFiber$') === 0; });
+    var root = el[key]; while (root && root.return) root = root.return;
+    var fns = { cw: null, ss: null }; var seen = new Set();
+    (function walk(f, d) {
+      if (!f || d > 50 || seen.has(f)) return; seen.add(f);
+      var p = f.memoizedProps || {};
+      if (typeof p.createWorkspace === 'function') fns.cw = p.createWorkspace;
+      if (typeof p.startSession === 'function') fns.ss = p.startSession;
+      walk(f.child, d + 1); walk(f.sibling, d);
+    })(root, 0);
+    return fns;
+  }
+
+  document.addEventListener('click', function (ev) {
+    var t = ev.target;
+    var btn = t && t.closest ? t.closest('button,[role=button]') : null;
+    if (!btn || !isAdd(btn)) return;
+    var picker = window.__DSH_DIRECTORY_PICKER__;
+    if (!picker || typeof picker.pick !== 'function') return;
+    LOG.push('click ' + (btn.getAttribute('aria-label') || ''));
+    ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation();
+    var fns = appFns();
+    var before = null;
+    // 原生 pick() 的桥响应在部分 OEM 上会迟到/为空；轮询 Kotlin 的权威当前目录，
+    // 一旦变化就喂给已验证的 createWorkspace/startSession 同步链路。
+    currentPath().then(function (p) { before = p; return Promise.resolve(picker.pick()); }).then(function (picked) {
+      LOG.push('picked ' + picked);
+      if (picked) return picked;
+      return waitChange(before, 200);
+    }).then(function (path) {
+      LOG.push('path ' + path);
+      if (!path || !fns || !fns.cw) return;
+      return fns.cw({ path: path }).then(function (ws) {
+        LOG.push('cw ' + (ws && ws.workspaceId));
+        if (ws && fns.ss) return fns.ss(ws.workspaceId, { clearPreviousDraft: false });
+      });
+    }).catch(function (e) { LOG.push('err ' + String(e)); });
+  }, true);
+})();
+""".trimIndent()
+}

@@ -1,0 +1,52 @@
+package ai.deepseek.dsh.android.host
+
+/**
+ * 启动期 WebView 注入脚本的单一入口（单次 evaluateJavascript）。
+ *
+ * 设置页导航沿用 DSH 原生实现，PluginUiScript / AccountUiScript **不再拼接进来**；
+ * 两个内嵌面板（设备权限 / 内置插件 / 关于）由 INJECT_BRIDGE_JS 自己注入到 [role=dialog]。
+ * __DSH_DISABLE_SETTINGS_PANELS__ === true 是全局 kill switch；这里不写该标记，
+ * 也不注入旧脚本，避免重复 section / nav 与覆盖外部设置。
+ *
+ * 保留的脚本：
+ * - PluginFetchBridgeScript.SCRIPT：把插件的 `/plugins/dsh-connect-workbuddy/...`
+ *   同源请求转给 Worker tunnel；必须在插件 client bundle 之前进入主世界。
+ * - INJECT_BRIDGE_JS：__DSH_POST__ / __DSH_NATIVE_DISPATCH__ / __DSH_ACCOUNT__ /
+ *   __DSH_PERMISSIONS__ 等桥能力；设置页内「设备权限」与「内置插件」两个面板共用
+ *   同一套 dialog 委托和原生内容显示/恢复逻辑。内置插件面板按官方卡片形态复刻
+ *   （会话插件 29 项 / 全局插件独立分组），不再走 plugin.manager.* 桥。
+ * - JsBridgeScript.SCRIPT：__dsh 运行时（网络/文件/命令），与设置页 UI 无关。
+ * - PerfFix.SCRIPT：CSS containment + 显式共享节流 observer API（rAF + debounce + Set 去重），
+ *   不改动任何既有 observer 的行为，UiLayoutFix 的同步菜单定位保持不变。
+ * - UiLayoutFix.SCRIPT：仅修正 portaled 菜单定位，不改设置页内容。
+ *
+ * LoadingUiScript.SCRIPT 不在这里拼接：它必须在 document-start 注入才能覆盖启动黑屏，
+ * 由 MainActivity 单独通过 addDocumentStartJavaScript 注册（与设置页无关）。
+ */
+object InjectedScripts {
+
+    /**
+     * 单次注入脚本：外层只做分组，内部 IIFE 依次同步执行。
+     * 外层没有声明任何变量，不会与内部脚本的 const/let 作用域冲突。
+     */
+    // 运行时拼接：常量折叠会生成超过 JVM 64KB UTF-8 上限的字符串常量字段。
+    // 所有片段都是不可变字符串，lazy 缓存只复用同一个拼接结果；内容、顺序与
+    // 注入点（MainActivity.onPageStarted 的 evaluateJavascript）完全不变。
+    val ALL: String by lazy {
+        "(function(){\n" +
+            // 必须先于插件 client bundle：把 /plugins/* 同源请求转给 Worker tunnel。
+            PluginFetchBridgeScript.SCRIPT + "\n" +
+            ai.deepseek.dsh.android.MainActivity.INJECT_BRIDGE_JS + "\n" +
+            BrandingScript.SCRIPT + "\n" +
+            LoginScript.SCRIPT + "\n" +
+            PreviewAutoStartScript.CAPTURE_SCRIPT + "\n" +
+            PluginInstallScript.SCRIPT + "\n" +
+            CredentialInputScript.SCRIPT + "\n" +
+            JsBridgeScript.SCRIPT + "\n" +
+            ai.deepseek.dsh.android.host.PerfFix.SCRIPT + "\n" +
+            UiLayoutFix.SCRIPT + "\n" +
+            SettingsScrollFix.SCRIPT + "\n" +
+            PythonRuntimeScript.SCRIPT + "\n" +
+            "})();"
+    }
+}

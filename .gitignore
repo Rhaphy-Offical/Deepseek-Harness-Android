@@ -1,0 +1,23 @@
+# Build outputs
+**/build/
+**/.cxx/
+**/.externalNativeBuild/
+*.apk
+
+# Gradle / local toolchain
+.gradle/
+.local-maven/
+local.properties
+*.iml
+.idea/
+captures/
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+
+# Secrets — never commit signing keys or local config
+*.jks
+*.keystore
+keystore/
+gradle.properties.local

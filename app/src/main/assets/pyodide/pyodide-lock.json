@@ -1,0 +1,28 @@
+{
+    "info":  {
+                 "abi_version":  "2026_0",
+                 "arch":  "wasm32",
+                 "platform":  "emscripten_5_0_3",
+                 "python":  "3.14.2"
+             },
+    "packages":  {
+                     "micropip":  {
+                                      "depends":  [
+
+                                                  ],
+                                      "file_name":  "micropip-0.11.1-py3-none-any.whl",
+                                      "imports":  [
+                                                      "micropip"
+                                                  ],
+                                      "install_dir":  "site",
+                                      "name":  "micropip",
+                                      "package_type":  "package",
+                                      "sha256":  "e2d52886594fd4cd0d0847110a1c34ae0134d3a970eb4496d3b5eb31ee2d8af6",
+                                      "tool":  {
+
+                                               },
+                                      "unvendored_tests":  false,
+                                      "version":  "0.11.1"
+                                  }
+                 }
+}

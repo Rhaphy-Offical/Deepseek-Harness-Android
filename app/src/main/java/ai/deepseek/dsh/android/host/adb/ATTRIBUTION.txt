@@ -1,0 +1,17 @@
+本目录下的 ADB 协议栈文件（AdbProtocol.kt / AdbMessage.kt / AdbClient.kt / AdbKey.kt / AdbMdns.kt）
+移植自 Shizuku（https://github.com/RikkaApps/Shizuku），许可证 Apache License 2.0。
+
+原始版权与许可声明保留在下列文件中：
+  D:/dsh plus/_ref/shizuku/Shizuku-master/LICENSE
+  D:/dsh plus/_ref/shizuku/Shizuku-master/README.md
+
+移植时仅做了以下**最小**改动，协议逻辑保持原样：
+  1. 包名 moe.shizuku.manager.adb → ai.deepseek.dsh.android.host.adb；
+  2. 去除 rikka.core / androidx.core / androidx.lifecycle 的外部依赖，
+     由同目录 ShizukuCompat.kt 提供行为等价的最小实现；
+  3. AdbMdns 的 Observer<Int> 回调改为 (Int) -> Unit 函数类型；
+  4. BuildUtils.atLeast29 改为本工程的同名等价物。
+
+用途：实现「无线调试 ADB」提权通道——设备自行发现本机 adbd 端口、
+用自持 RSA 密钥完成 AUTH token 签名、OPEN shell 流，从而获得 uid 2000 权限。
+整个流程在设备内完成，不依赖 Shizuku 应用本体，也不连接任何电脑。

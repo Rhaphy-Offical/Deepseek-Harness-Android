@@ -1,0 +1,2305 @@
+{
+  "host.describe": {
+    "req": {
+      "type": "client-request",
+      "rpcId": "8c416afb-790b-4fd3-884b-6759b25ab254",
+      "method": "host.describe",
+      "payload": {}
+    },
+    "resp": {
+      "type": "server-response",
+      "rpcId": "8c416afb-790b-4fd3-884b-6759b25ab254",
+      "result": {
+        "ok": true,
+        "value": {
+          "version": "0.0.1",
+          "cwd": "/storage/emulated/0",
+          "provider": "deepseek-official",
+          "model": "deepseek-v4-flash",
+          "attachedSessions": 0,
+          "home": "/storage/emulated/0",
+          "canOpenPath": false,
+          "platform": "android",
+          "variant": "dsh-android-local"
+        }
+      }
+    }
+  },
+  "dynamicCordisRunner/syncInspectManifest": {
+    "req": {
+      "type": "client-request",
+      "rpcId": "c1a0aa54-771d-49af-88af-e1a518249046",
+      "method": "dynamicCordisRunner/syncInspectManifest",
+      "payload": {
+        "args": {
+          "providers": [
+            {
+              "id": "Service",
+              "description": "Progressive Client Service discovery: compact capability/signature directory, then one exact coding contract.",
+              "methods": [
+                {
+                  "name": "listService",
+                  "description": "Progressive Client Service discovery: compact capability/signature directory, then one exact coding contract.",
+                  "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "description": "Exact Service key. Omit it for the compact Service and method-signature directory."
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "description": "Compact Service directory, or one exact Service contract with only its referenced type declarations."
+                  }
+                }
+              ]
+            },
+            {
+              "id": "Event",
+              "description": "Progressive Client Event discovery: compact listener directory, then one exact event contract.",
+              "methods": [
+                {
+                  "name": "listEvents",
+                  "description": "Progressive Client Event discovery: compact listener directory, then one exact event contract.",
+                  "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                      "event": {
+                        "type": "string",
+                        "description": "Exact Event name. Omit it for the compact Event and listener-signature directory."
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "description": "Compact Event directory, or one exact Event contract with only its referenced type declarations."
+                  }
+                }
+              ]
+            },
+            {
+              "id": "Builtin",
+              "description": "Plain-JavaScript symbols available to a dynamic Client half.",
+              "methods": [
+                {
+                  "name": "listBuiltins",
+                  "description": "Plain-JavaScript symbols available to a dynamic Client half.",
+                  "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "description": "JSON data owned by this inspect provider."
+                  }
+                }
+              ]
+            },
+            {
+              "id": "Slots",
+              "description": "Progressive live Slot inspection: compact purpose/topology trees plus one exact Slot contract.",
+              "methods": [
+                {
+                  "name": "listSubTree",
+                  "description": "Return compact live Slot trees for navigation. With root, also return the selected Slot's full contract and occupants.",
+                  "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                      "root": {
+                        "type": "string",
+                        "description": "Exact live Slot key. When supplied, selected contains the full contract for this Slot."
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "description": "Compact purpose/topology trees. With root, selected also contains that Slot's full contract and live occupants."
+                  }
+                }
+              ]
+            },
+            {
+              "id": "Theme",
+              "description": "Current theme token names and light/dark override requirements.",
+              "methods": [
+                {
+                  "name": "listTokens",
+                  "description": "Current theme token names and light/dark override requirements.",
+                  "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                  },
+                  "outputSchema": {
+                    "description": "JSON data owned by this inspect provider."
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "resp": {
+      "type": "server-response",
+      "rpcId": "c1a0aa54-771d-49af-88af-e1a518249046",
+      "result": {
+        "ok": true,
+        "value": null
+      }
+    }
+  },
+  "settings.describe": {
+    "req": {
+      "type": "client-request",
+      "rpcId": "04e0c22a-97b0-4f2a-965e-81e32375d4f4",
+      "method": "settings.describe",
+      "payload": {}
+    },
+    "resp": {
+      "type": "server-response",
+      "rpcId": "04e0c22a-97b0-4f2a-965e-81e32375d4f4",
+      "result": {
+        "ok": true,
+        "value": {
+          "writable": true,
+          "hasDocument": true,
+          "namespaces": [
+            {
+              "ns": "agent-default-model",
+              "schema": {
+                "uid": 31,
+                "refs": {
+                  "27": {
+                    "type": "string",
+                    "meta": {
+                      "required": true
+                    }
+                  },
+                  "29": {
+                    "type": "string",
+                    "meta": {
+                      "required": true
+                    }
+                  },
+                  "30": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "31": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "provider": 27,
+                      "model": 29,
+                      "reasoningEffort": 30
+                    }
+                  }
+                }
+              },
+              "value": {
+                "provider": "deepseek-official",
+                "model": "deepseek-v4-flash"
+              },
+              "base": {
+                "provider": "deepseek-official",
+                "model": "deepseek-v4-flash"
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "ui-theme",
+              "schema": {
+                "uid": 225,
+                "refs": {
+                  "219": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "light"
+                  },
+                  "221": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "dark"
+                  },
+                  "223": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "system"
+                  },
+                  "224": {
+                    "type": "union",
+                    "meta": {
+                      "default": "system"
+                    },
+                    "list": [
+                      219,
+                      221,
+                      223
+                    ]
+                  },
+                  "225": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "preference": 224
+                    }
+                  }
+                }
+              },
+              "value": {
+                "preference": "system"
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "locale",
+              "schema": {
+                "uid": 232,
+                "refs": {
+                  "228": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "zh"
+                  },
+                  "230": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "en"
+                  },
+                  "231": {
+                    "type": "union",
+                    "meta": {
+                      "required": false
+                    },
+                    "list": [
+                      228,
+                      230
+                    ]
+                  },
+                  "232": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "preference": 231
+                    }
+                  }
+                }
+              },
+              "value": {},
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "ui-onboarding",
+              "schema": {
+                "uid": 234,
+                "refs": {
+                  "233": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "234": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "welcomeNoticeVersion": 233
+                    }
+                  }
+                }
+              },
+              "value": {
+                "welcomeNoticeVersion": "2026-08-13.1"
+              },
+              "user": {
+                "welcomeNoticeVersion": "2026-08-13.1"
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "ui-conversation",
+              "schema": {
+                "uid": 241,
+                "refs": {
+                  "237": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "queue"
+                  },
+                  "239": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "steer"
+                  },
+                  "240": {
+                    "type": "union",
+                    "meta": {
+                      "default": "queue"
+                    },
+                    "list": [
+                      237,
+                      239
+                    ]
+                  },
+                  "241": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "busyEnter": 240
+                    }
+                  }
+                }
+              },
+              "value": {
+                "busyEnter": "queue"
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "llm-deepseek",
+              "schema": {
+                "uid": 351,
+                "refs": {
+                  "2": {
+                    "type": "number",
+                    "meta": {
+                      "max": 2147483647,
+                      "default": 500
+                    }
+                  },
+                  "5": {
+                    "type": "number",
+                    "meta": {
+                      "max": 2147483647,
+                      "default": 10000
+                    }
+                  },
+                  "9": {
+                    "type": "number",
+                    "meta": {
+                      "min": 0,
+                      "max": 1,
+                      "default": 0.1
+                    }
+                  },
+                  "10": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "initialDelayMs": 2,
+                      "maxDelayMs": 5,
+                      "jitterRatio": 9
+                    }
+                  },
+                  "12": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "normal"
+                  },
+                  "17": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 0,
+                      "max": 9007199254740991,
+                      "default": 5
+                    }
+                  },
+                  "18": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "20": {
+                    "type": "array",
+                    "meta": {
+                      "default": [
+                        "EMPTY_RESPONSE",
+                        "RATE_LIMIT",
+                        "SERVER",
+                        "TIMEOUT",
+                        "TRANSPORT"
+                      ]
+                    },
+                    "inner": 18
+                  },
+                  "21": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "mode": 12,
+                      "maxRetries": 17,
+                      "retryableCodes": 20,
+                      "backoff": 10
+                    }
+                  },
+                  "23": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "always"
+                  },
+                  "24": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "mode": 23,
+                      "backoff": 10
+                    }
+                  },
+                  "25": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      21,
+                      24
+                    ]
+                  },
+                  "247": {
+                    "type": "string",
+                    "meta": {
+                      "required": true
+                    }
+                  },
+                  "248": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "249": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "252": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1
+                    }
+                  },
+                  "255": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1
+                    }
+                  },
+                  "256": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      258,
+                      260
+                    ]
+                  },
+                  "258": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "text"
+                  },
+                  "260": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "image"
+                  },
+                  "263": {
+                    "type": "array",
+                    "meta": {
+                      "default": [
+                        "text"
+                      ],
+                      "min": 1
+                    },
+                    "inner": 256
+                  },
+                  "266": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1
+                    }
+                  },
+                  "269": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1
+                    }
+                  },
+                  "270": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      272,
+                      274
+                    ]
+                  },
+                  "272": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "auto"
+                  },
+                  "274": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "low"
+                  },
+                  "275": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "id": 247,
+                      "name": 248,
+                      "description": 249,
+                      "contextWindow": 252,
+                      "maxTokens": 255,
+                      "inputModalities": 263,
+                      "imagePixelBudget": 266,
+                      "imageMaxBytes": 269,
+                      "imageDetail": 270
+                    }
+                  },
+                  "278": {
+                    "type": "string",
+                    "meta": {
+                      "role": "credential-ref",
+                      "default": "DEEPSEEK_API_KEY"
+                    }
+                  },
+                  "279": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "280": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      282,
+                      284
+                    ]
+                  },
+                  "282": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "enabled"
+                  },
+                  "284": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "disabled"
+                  },
+                  "285": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      287,
+                      289,
+                      291,
+                      293
+                    ]
+                  },
+                  "287": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "off"
+                  },
+                  "289": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "low"
+                  },
+                  "291": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "high"
+                  },
+                  "293": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "max"
+                  },
+                  "298": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "max": 9007199254740991,
+                      "default": 256000
+                    }
+                  },
+                  "302": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 1000000
+                    }
+                  },
+                  "304": {
+                    "type": "array",
+                    "meta": {
+                      "default": [
+                        {
+                          "id": "deepseek-v4-flash",
+                          "name": "DeepSeek-V4-Flash",
+                          "contextWindow": 1000000
+                        },
+                        {
+                          "id": "deepseek-v4-pro",
+                          "name": "DeepSeek-V4-Pro",
+                          "contextWindow": 1000000
+                        },
+                        {
+                          "id": "deepseek-v4-flash-vision-exp",
+                          "name": "DeepSeek-V4-Flash-Vision-Exp",
+                          "contextWindow": 1000000,
+                          "inputModalities": [
+                            "text",
+                            "image"
+                          ],
+                          "imagePixelBudget": 640000,
+                          "imageMaxBytes": 1048576
+                        }
+                      ]
+                    },
+                    "inner": 275
+                  },
+                  "308": {
+                    "type": "number",
+                    "meta": {
+                      "min": 5e-324,
+                      "max": 2147483647,
+                      "default": 300000
+                    }
+                  },
+                  "312": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 134217728
+                    }
+                  },
+                  "316": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 20971520
+                    }
+                  },
+                  "320": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 600
+                    }
+                  },
+                  "324": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 67108864
+                    }
+                  },
+                  "328": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 10485760
+                    }
+                  },
+                  "332": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 20
+                    }
+                  },
+                  "336": {
+                    "type": "number",
+                    "meta": {
+                      "min": 5e-324,
+                      "max": 2147483647,
+                      "default": 60000
+                    }
+                  },
+                  "341": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 3600,
+                      "max": 2592000,
+                      "default": 604800
+                    }
+                  },
+                  "345": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 0,
+                      "default": 3600
+                    }
+                  },
+                  "350": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "max": 1000,
+                      "default": 100
+                    }
+                  },
+                  "351": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "apiKeyEnv": 278,
+                      "baseURL": 279,
+                      "thinking": 280,
+                      "reasoningEffort": 285,
+                      "maxTokens": 298,
+                      "defaultContextWindow": 302,
+                      "models": 304,
+                      "streamIdleTimeoutMs": 308,
+                      "maxRequestFilesBytes": 312,
+                      "maxInlineRequestImageBytes": 316,
+                      "maxImagesPerRequest": 320,
+                      "imageOffloadByteQuantum": 324,
+                      "inlineImageOffloadByteQuantum": 328,
+                      "imageOffloadCountQuantum": 332,
+                      "filesApiTimeoutMs": 336,
+                      "fileExpiresAfterSeconds": 341,
+                      "fileRefreshMarginSeconds": 345,
+                      "fileQuotaCleanupBatch": 350,
+                      "retryPolicy": 25
+                    }
+                  }
+                }
+              },
+              "value": {
+                "apiKeyEnv": "DEEPSEEK_API_KEY",
+                "maxTokens": 256000,
+                "defaultContextWindow": 1000000,
+                "models": [
+                  {
+                    "id": "deepseek-v4-flash",
+                    "name": "DeepSeek-V4-Flash",
+                    "contextWindow": 1000000,
+                    "inputModalities": [
+                      "text"
+                    ]
+                  },
+                  {
+                    "id": "deepseek-v4-pro",
+                    "name": "DeepSeek-V4-Pro",
+                    "contextWindow": 1000000,
+                    "inputModalities": [
+                      "text"
+                    ]
+                  },
+                  {
+                    "id": "deepseek-v4-flash-vision-exp",
+                    "name": "DeepSeek-V4-Flash-Vision-Exp",
+                    "contextWindow": 1000000,
+                    "inputModalities": [
+                      "text",
+                      "image"
+                    ],
+                    "imagePixelBudget": 640000,
+                    "imageMaxBytes": 1048576
+                  }
+                ],
+                "streamIdleTimeoutMs": 300000,
+                "maxRequestFilesBytes": 134217728,
+                "maxInlineRequestImageBytes": 20971520,
+                "maxImagesPerRequest": 600,
+                "imageOffloadByteQuantum": 67108864,
+                "inlineImageOffloadByteQuantum": 10485760,
+                "imageOffloadCountQuantum": 20,
+                "filesApiTimeoutMs": 60000,
+                "fileExpiresAfterSeconds": 604800,
+                "fileRefreshMarginSeconds": 3600,
+                "fileQuotaCleanupBatch": 100
+              },
+              "base": {
+                "apiKeyEnv": "DEEPSEEK_API_KEY",
+                "maxTokens": 256000,
+                "defaultContextWindow": 1000000,
+                "models": [
+                  {
+                    "id": "deepseek-v4-flash",
+                    "name": "DeepSeek-V4-Flash",
+                    "contextWindow": 1000000,
+                    "inputModalities": [
+                      "text"
+                    ]
+                  },
+                  {
+                    "id": "deepseek-v4-pro",
+                    "name": "DeepSeek-V4-Pro",
+                    "contextWindow": 1000000,
+                    "inputModalities": [
+                      "text"
+                    ]
+                  },
+                  {
+                    "id": "deepseek-v4-flash-vision-exp",
+                    "name": "DeepSeek-V4-Flash-Vision-Exp",
+                    "contextWindow": 1000000,
+                    "inputModalities": [
+                      "text",
+                      "image"
+                    ],
+                    "imagePixelBudget": 640000,
+                    "imageMaxBytes": 1048576
+                  }
+                ],
+                "streamIdleTimeoutMs": 300000,
+                "maxRequestFilesBytes": 134217728,
+                "maxInlineRequestImageBytes": 20971520,
+                "maxImagesPerRequest": 600,
+                "imageOffloadByteQuantum": 67108864,
+                "inlineImageOffloadByteQuantum": 10485760,
+                "imageOffloadCountQuantum": 20,
+                "filesApiTimeoutMs": 60000,
+                "fileExpiresAfterSeconds": 604800,
+                "fileRefreshMarginSeconds": 3600,
+                "fileQuotaCleanupBatch": 100
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "web-search-deepseek",
+              "schema": {
+                "uid": 395,
+                "refs": {
+                  "378": {
+                    "type": "string",
+                    "meta": {
+                      "role": "secret"
+                    }
+                  },
+                  "381": {
+                    "type": "string",
+                    "meta": {
+                      "role": "credential-ref",
+                      "default": "DEEPSEEK_API_KEY"
+                    }
+                  },
+                  "382": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "384": {
+                    "type": "string",
+                    "meta": {
+                      "default": "deepseek-v4-flash"
+                    }
+                  },
+                  "386": {
+                    "type": "string",
+                    "meta": {
+                      "default": "2023-06-01"
+                    }
+                  },
+                  "390": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 4096
+                    }
+                  },
+                  "394": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 5
+                    }
+                  },
+                  "395": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "apiKey": 378,
+                      "apiKeyEnv": 381,
+                      "baseURL": 382,
+                      "model": 384,
+                      "apiVersion": 386,
+                      "maxTokens": 390,
+                      "maxUses": 394
+                    }
+                  }
+                }
+              },
+              "value": {
+                "apiKeyEnv": "DEEPSEEK_API_KEY",
+                "model": "deepseek-v4-flash",
+                "apiVersion": "2023-06-01",
+                "maxTokens": 4096,
+                "maxUses": 5
+              },
+              "base": {
+                "apiKeyEnv": "DEEPSEEK_API_KEY",
+                "model": "deepseek-v4-flash",
+                "apiVersion": "2023-06-01",
+                "maxTokens": 4096,
+                "maxUses": 5
+              },
+              "applies": "live",
+              "secrets": [
+                {
+                  "path": [
+                    "apiKey"
+                  ],
+                  "set": false
+                }
+              ],
+              "revision": 0
+            },
+            {
+              "ns": "agent-loop",
+              "schema": {
+                "uid": 116,
+                "refs": {
+                  "115": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 10
+                    }
+                  },
+                  "116": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "maxParallelToolCalls": 115
+                    }
+                  }
+                }
+              },
+              "value": {
+                "maxParallelToolCalls": 10
+              },
+              "base": {
+                "maxParallelToolCalls": 10
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "agent-presets",
+              "schema": {
+                "uid": 449,
+                "refs": {
+                  "448": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "449": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "default": 448
+                    }
+                  }
+                }
+              },
+              "value": {
+                "default": "standard"
+              },
+              "base": {
+                "default": "standard"
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "shell",
+              "schema": {
+                "uid": 435,
+                "refs": {
+                  "423": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "425": {
+                    "type": "number",
+                    "meta": {
+                      "default": 120000
+                    }
+                  },
+                  "427": {
+                    "type": "number",
+                    "meta": {
+                      "default": 600000
+                    }
+                  },
+                  "429": {
+                    "type": "number",
+                    "meta": {
+                      "default": 64000
+                    }
+                  },
+                  "431": {
+                    "type": "number",
+                    "meta": {
+                      "default": 67108864
+                    }
+                  },
+                  "433": {
+                    "type": "number",
+                    "meta": {
+                      "default": 3000
+                    }
+                  },
+                  "434": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "435": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "cwd": 423,
+                      "timeoutMs": 425,
+                      "maxTimeoutMs": 427,
+                      "maxOutputBytes": 429,
+                      "maxSpillBytes": 431,
+                      "graceMs": 433,
+                      "pwshPath": 434
+                    }
+                  }
+                }
+              },
+              "value": {
+                "timeoutMs": 120000,
+                "maxTimeoutMs": 600000,
+                "maxOutputBytes": 64000,
+                "maxSpillBytes": 67108864,
+                "graceMs": 3000
+              },
+              "base": {
+                "timeoutMs": 120000,
+                "maxTimeoutMs": 600000,
+                "maxOutputBytes": 64000,
+                "maxSpillBytes": 67108864,
+                "graceMs": 3000
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "permission",
+              "schema": {
+                "uid": 739,
+                "refs": {
+                  "734": {
+                    "type": "const",
+                    "meta": {},
+                    "value": "read-only"
+                  },
+                  "735": {
+                    "type": "const",
+                    "meta": {},
+                    "value": "workspace-write"
+                  },
+                  "736": {
+                    "type": "const",
+                    "meta": {},
+                    "value": "danger-full-access"
+                  },
+                  "738": {
+                    "type": "union",
+                    "meta": {
+                      "required": true
+                    },
+                    "list": [
+                      734,
+                      735,
+                      736
+                    ]
+                  },
+                  "739": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "defaultPreset": 738
+                    }
+                  }
+                }
+              },
+              "value": {
+                "defaultPreset": "workspace-write"
+              },
+              "base": {
+                "defaultPreset": "workspace-write"
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            },
+            {
+              "ns": "llm-pi-ai",
+              "schema": {
+                "uid": 933,
+                "refs": {
+                  "2": {
+                    "type": "number",
+                    "meta": {
+                      "max": 2147483647,
+                      "default": 500
+                    }
+                  },
+                  "5": {
+                    "type": "number",
+                    "meta": {
+                      "max": 2147483647,
+                      "default": 10000
+                    }
+                  },
+                  "9": {
+                    "type": "number",
+                    "meta": {
+                      "min": 0,
+                      "max": 1,
+                      "default": 0.1
+                    }
+                  },
+                  "10": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "initialDelayMs": 2,
+                      "maxDelayMs": 5,
+                      "jitterRatio": 9
+                    }
+                  },
+                  "12": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "normal"
+                  },
+                  "17": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 0,
+                      "max": 9007199254740991,
+                      "default": 5
+                    }
+                  },
+                  "18": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "20": {
+                    "type": "array",
+                    "meta": {
+                      "default": [
+                        "EMPTY_RESPONSE",
+                        "RATE_LIMIT",
+                        "SERVER",
+                        "TIMEOUT",
+                        "TRANSPORT"
+                      ]
+                    },
+                    "inner": 18
+                  },
+                  "21": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "mode": 12,
+                      "maxRetries": 17,
+                      "retryableCodes": 20,
+                      "backoff": 10
+                    }
+                  },
+                  "23": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "always"
+                  },
+                  "24": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "mode": 23,
+                      "backoff": 10
+                    }
+                  },
+                  "25": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      21,
+                      24
+                    ]
+                  },
+                  "740": {
+                    "type": "number",
+                    "meta": {}
+                  },
+                  "741": {
+                    "type": "number",
+                    "meta": {}
+                  },
+                  "742": {
+                    "type": "number",
+                    "meta": {}
+                  },
+                  "743": {
+                    "type": "number",
+                    "meta": {}
+                  },
+                  "744": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "minimal": 740,
+                      "low": 741,
+                      "medium": 742,
+                      "high": 743
+                    }
+                  },
+                  "745": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "746": {
+                    "type": "number",
+                    "meta": {}
+                  },
+                  "747": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "748": {
+                    "type": "const",
+                    "meta": {},
+                    "value": null
+                  },
+                  "751": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "thinking.enabled"
+                  },
+                  "753": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "thinking.effort"
+                  },
+                  "754": {
+                    "type": "union",
+                    "meta": {
+                      "required": true
+                    },
+                    "list": [
+                      751,
+                      753
+                    ]
+                  },
+                  "755": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "756": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "$var": 754,
+                      "omitWhenOff": 755
+                    }
+                  },
+                  "757": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      745,
+                      746,
+                      747,
+                      748,
+                      756
+                    ]
+                  },
+                  "758": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "759": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "760": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "761": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "762": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      764,
+                      766
+                    ]
+                  },
+                  "764": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "max_completion_tokens"
+                  },
+                  "766": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "max_tokens"
+                  },
+                  "767": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "768": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "769": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "770": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "771": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      773,
+                      775,
+                      777,
+                      779,
+                      781,
+                      783,
+                      785,
+                      787,
+                      789,
+                      791
+                    ]
+                  },
+                  "773": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "openai"
+                  },
+                  "775": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "deepseek"
+                  },
+                  "777": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "openrouter"
+                  },
+                  "779": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "together"
+                  },
+                  "781": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "zai"
+                  },
+                  "783": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "qwen"
+                  },
+                  "785": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "chat-template"
+                  },
+                  "787": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "qwen-chat-template"
+                  },
+                  "789": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "string-thinking"
+                  },
+                  "791": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "ant-ling"
+                  },
+                  "792": {
+                    "type": "dict",
+                    "meta": {
+                      "default": {}
+                    },
+                    "inner": 757,
+                    "sKey": 793
+                  },
+                  "793": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "794": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "795": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      797
+                    ]
+                  },
+                  "797": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "anthropic"
+                  },
+                  "798": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "799": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "800": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "801": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "802": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "803": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "804": {
+                    "type": "boolean",
+                    "meta": {}
+                  },
+                  "805": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "supportsStore": 758,
+                      "supportsDeveloperRole": 759,
+                      "supportsReasoningEffort": 760,
+                      "supportsUsageInStreaming": 761,
+                      "maxTokensField": 762,
+                      "requiresToolResultName": 767,
+                      "requiresAssistantAfterToolResult": 768,
+                      "requiresThinkingAsText": 769,
+                      "requiresReasoningContentOnAssistantMessages": 770,
+                      "thinkingFormat": 771,
+                      "chatTemplateKwargs": 792,
+                      "supportsStrictMode": 794,
+                      "cacheControlFormat": 795,
+                      "supportsLongCacheRetention": 798,
+                      "supportsEagerToolInputStreaming": 799,
+                      "supportsCacheControlOnTools": 800,
+                      "supportsTemperature": 801,
+                      "forceAdaptiveThinking": 802,
+                      "allowEmptySignature": 803,
+                      "supportsStrictTools": 804
+                    }
+                  },
+                  "806": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "807": {
+                    "type": "const",
+                    "meta": {},
+                    "value": null
+                  },
+                  "808": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      806,
+                      807
+                    ]
+                  },
+                  "809": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      811,
+                      813,
+                      815,
+                      817,
+                      819,
+                      821,
+                      823
+                    ]
+                  },
+                  "811": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "off"
+                  },
+                  "813": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "minimal"
+                  },
+                  "815": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "low"
+                  },
+                  "817": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "medium"
+                  },
+                  "819": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "high"
+                  },
+                  "821": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "xhigh"
+                  },
+                  "823": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "max"
+                  },
+                  "824": {
+                    "type": "dict",
+                    "meta": {
+                      "default": {}
+                    },
+                    "inner": 808,
+                    "sKey": 809
+                  },
+                  "825": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "828": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1
+                    }
+                  },
+                  "831": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1
+                    }
+                  },
+                  "832": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      834,
+                      836
+                    ]
+                  },
+                  "834": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "text"
+                  },
+                  "836": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "image"
+                  },
+                  "837": {
+                    "type": "array",
+                    "meta": {
+                      "default": []
+                    },
+                    "inner": 832
+                  },
+                  "838": {
+                    "type": "const",
+                    "meta": {},
+                    "value": false
+                  },
+                  "839": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      838,
+                      824
+                    ]
+                  },
+                  "841": {
+                    "type": "string",
+                    "meta": {
+                      "required": true
+                    }
+                  },
+                  "842": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "id": 841,
+                      "name": 825,
+                      "contextWindow": 828,
+                      "maxTokens": 831,
+                      "input": 837,
+                      "reasoningEfforts": 839,
+                      "compat": 805
+                    }
+                  },
+                  "843": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "name": 825,
+                      "contextWindow": 828,
+                      "maxTokens": 831,
+                      "input": 837,
+                      "reasoningEfforts": 839,
+                      "compat": 805
+                    }
+                  },
+                  "845": {
+                    "type": "string",
+                    "meta": {
+                      "role": "credential-ref"
+                    }
+                  },
+                  "846": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "847": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      849,
+                      851,
+                      853
+                    ]
+                  },
+                  "849": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "openai-completions"
+                  },
+                  "851": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "openai-responses"
+                  },
+                  "853": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "anthropic-messages"
+                  },
+                  "854": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "855": {
+                    "type": "array",
+                    "meta": {
+                      "default": []
+                    },
+                    "inner": 842
+                  },
+                  "856": {
+                    "type": "dict",
+                    "meta": {
+                      "default": {}
+                    },
+                    "inner": 843,
+                    "sKey": 857
+                  },
+                  "857": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "861": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 262144
+                    }
+                  },
+                  "865": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 32768
+                    }
+                  },
+                  "866": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      868,
+                      870
+                    ]
+                  },
+                  "868": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "text"
+                  },
+                  "870": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "image"
+                  },
+                  "872": {
+                    "type": "array",
+                    "meta": {
+                      "default": [
+                        "text"
+                      ]
+                    },
+                    "inner": 866
+                  },
+                  "873": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "874": {
+                    "type": "dict",
+                    "meta": {
+                      "default": {}
+                    },
+                    "inner": 873,
+                    "sKey": 875
+                  },
+                  "875": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "876": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      878,
+                      880,
+                      882,
+                      884,
+                      886,
+                      888,
+                      890
+                    ]
+                  },
+                  "878": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "off"
+                  },
+                  "880": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "minimal"
+                  },
+                  "882": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "low"
+                  },
+                  "884": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "medium"
+                  },
+                  "886": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "high"
+                  },
+                  "888": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "xhigh"
+                  },
+                  "890": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "max"
+                  },
+                  "891": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      893,
+                      895,
+                      897
+                    ]
+                  },
+                  "893": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "none"
+                  },
+                  "895": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "short"
+                  },
+                  "897": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "long"
+                  },
+                  "898": {
+                    "type": "union",
+                    "meta": {},
+                    "list": [
+                      900,
+                      902,
+                      904,
+                      906
+                    ]
+                  },
+                  "900": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "sse"
+                  },
+                  "902": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "websocket"
+                  },
+                  "904": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "websocket-cached"
+                  },
+                  "906": {
+                    "type": "const",
+                    "meta": {
+                      "required": true
+                    },
+                    "value": "auto"
+                  },
+                  "909": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 0
+                    }
+                  },
+                  "912": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 0
+                    }
+                  },
+                  "916": {
+                    "type": "number",
+                    "meta": {
+                      "min": 5e-324,
+                      "max": 2147483647,
+                      "default": 300000
+                    }
+                  },
+                  "920": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 20971520
+                    }
+                  },
+                  "924": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 4194304
+                    }
+                  },
+                  "928": {
+                    "type": "number",
+                    "meta": {
+                      "step": 1,
+                      "min": 1,
+                      "default": 1048576
+                    }
+                  },
+                  "929": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "apiKeyEnv": 845,
+                      "displayName": 846,
+                      "api": 847,
+                      "baseURL": 854,
+                      "models": 855,
+                      "modelOverrides": 856,
+                      "compat": 805,
+                      "defaultContextWindow": 861,
+                      "defaultMaxTokens": 865,
+                      "defaultInput": 872,
+                      "headers": 874,
+                      "reasoning": 876,
+                      "thinkingBudgets": 744,
+                      "cacheRetention": 891,
+                      "transport": 898,
+                      "timeoutMs": 909,
+                      "websocketConnectTimeoutMs": 912,
+                      "streamIdleTimeoutMs": 916,
+                      "maxRequestImageBytes": 920,
+                      "requestImagePixelBudget": 924,
+                      "requestImageMaxBytes": 928,
+                      "retryPolicy": 25
+                    }
+                  },
+                  "931": {
+                    "type": "string",
+                    "meta": {}
+                  },
+                  "932": {
+                    "type": "dict",
+                    "meta": {
+                      "default": {}
+                    },
+                    "inner": 929,
+                    "sKey": 931
+                  },
+                  "933": {
+                    "type": "object",
+                    "meta": {
+                      "default": {}
+                    },
+                    "dict": {
+                      "providers": 932
+                    }
+                  }
+                }
+              },
+              "value": {
+                "providers": {}
+              },
+              "base": {
+                "providers": {}
+              },
+              "applies": "live",
+              "secrets": [],
+              "revision": 0
+            }
+          ]
+        }
+      }
+    }
+  },
+  "dynamicCordisRunner/inventory": {
+    "req": {
+      "type": "client-request",
+      "rpcId": "6677bdea-018e-46bd-a426-3a8a3ab656b6",
+      "method": "dynamicCordisRunner/inventory",
+      "payload": {
+        "args": {}
+      }
+    },
+    "resp": {
+      "type": "server-response",
+      "rpcId": "6677bdea-018e-46bd-a426-3a8a3ab656b6",
+      "result": {
+        "ok": true,
+        "value": []
+      }
+    }
+  },
+  "credentials.describe": {
+    "req": {
+      "type": "client-request",
+      "rpcId": "d958f09a-8001-43c0-959b-3fd8113082f7",
+      "method": "credentials.describe",
+      "payload": {
+        "refs": [
+          "DEEPSEEK_API_KEY"
+        ]
+      }
+    },
+    "resp": {
+      "type": "server-response",
+      "rpcId": "d958f09a-8001-43c0-959b-3fd8113082f7",
+      "result": {
+        "ok": true,
+        "value": {
+          "credentials": {
+            "DEEPSEEK_API_KEY": {
+              "configured": true,
+              "source": "file",
+              "writable": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "agentPreset.list": {
+    "req": {
+      "type": "client-request",
+      "rpcId": "caef5853-5ff0-49cc-abdf-e8e26540fa86",
+      "method": "agentPreset.list",
+      "payload": {}
+    },
+    "resp": {
+      "type": "server-response",
+      "rpcId": "caef5853-5ff0-49cc-abdf-e8e26540fa86",
+      "result": {
+        "ok": true,
+        "value": {
+          "presets": [
+            {
+              "id": "standard",
+              "trust": "system",
+              "isDefault": true,
+              "name": "标准模式",
+              "description": "移动端标准模式：支持对话、附件、联网检索与设备能力调用；文件通过系统分享与存储访问框架处理。"
+            },
+            {
+              "id": "code",
+              "trust": "system",
+              "isDefault": false,
+              "name": "PTC 模式",
+              "description": "移动端 PTC 模式：在标准能力之上提供轻量脚本编排，命令在设备沙箱内执行。"
+            },
+            {
+              "id": "minimal",
+              "trust": "system",
+              "isDefault": false,
+              "name": "极简模式",
+              "description": "移动端极简模式：仅保留对话与基础工具，适合快速问答。"
+            },
+            {
+              "id": "cordis",
+              "trust": "system",
+              "isDefault": false,
+              "name": "创造模式",
+              "description": "移动端创造模式：用于创建自定义 Agent preset，支持运行时检查与插件实验。"
+            }
+          ],
+          "authorable": true,
+          "hasDocument": true
+        }
+      }
+    }
+  }
+}
