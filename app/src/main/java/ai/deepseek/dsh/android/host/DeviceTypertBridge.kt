@@ -56,6 +56,8 @@ class DeviceTypertBridge(private val context: Context) {
     /** 实例持有锁；root 每次取最新的 SAF 工作区，避免切换工作区后用旧 root。 */
     private val vcs by lazy { WorkspaceVcs { workspaceRoot() } }
     private val workspaceIndex by lazy { WorkspaceIndex { workspaceRoot() } }
+    /** 用户添加的插件市场索引源，存于应用私有 SharedPreferences，与工作区/SAF 无关。 */
+    private val marketIndexes by lazy { MarketIndexStore(appContext) }
 
     /**
      * 宿主注入同一份 shell：两侧的 adb key、wirelessPort、builtinHandler 完全一致。
@@ -133,6 +135,9 @@ class DeviceTypertBridge(private val context: Context) {
         "index.build" -> workspaceIndex.build(args)
         "index.search" -> workspaceIndex.search(args)
         "index.status" -> workspaceIndex.status()
+        // 插件市场索引源：Worker 侧的 WorkerMarketIndex 经同源 RPC 读写，带本机 token 门禁。
+        "pluginMarket/getIndexes" -> JSONObject().put("sources", marketIndexes.list())
+        "pluginMarket/setIndexes" -> marketIndexSet(args)
         else -> error("UNSUPPORTED", "no device typert route for $method")
     }
 
@@ -843,6 +848,31 @@ class DeviceTypertBridge(private val context: Context) {
             .put("accessibility", safe { AccessibilityState.isUsable(appContext) })
     }
 
+    // ---- 插件市场索引源 ----
+
+    /**
+     * 整体替换用户索引源。只接受 HTTP(S) 地址——设备上无法本地 clone Git 仓库，也无法读取
+     * `file://` 路径；明确拒绝而不是静默写入。固定的 overlay 目录不经过这里，由 Worker 合成。
+     * args: {urls:[string,...]} → {ok,sources:[{id,url,type,enabled},...]}。
+     */
+    private fun marketIndexSet(args: JSONObject): JSONObject {
+        val urls = args.optJSONArray("urls")
+            ?: fail("INVALID_ARGUMENT", "pluginMarket/setIndexes 需要 urls 数组")
+        if (urls.length() > MAX_MARKET_INDEXES) {
+            fail("TOO_MANY_INDEXES", "索引源最多 $MAX_MARKET_INDEXES 个")
+        }
+        for (i in 0 until urls.length()) {
+            val url = urls.optString(i, "").trim()
+            if (url.isEmpty()) continue
+            val lower = url.lowercase(Locale.ROOT)
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+                fail("UNSUPPORTED_INDEX_SOURCE", "设备端仅支持 HTTP(S) 索引源：$url")
+            }
+        }
+        val sources = marketIndexes.set(urls)
+        return JSONObject().put("ok", true).put("sources", sources)
+    }
+
     // ---- 工作区边界 ----
 
     private fun workspaceRoot(): File {
@@ -962,6 +992,7 @@ class DeviceTypertBridge(private val context: Context) {
             "host.describe", "device.info",
             "vcs.init", "vcs.status", "vcs.commit", "vcs.diff", "vcs.log", "vcs.restore",
             "index.build", "index.search", "index.status",
+            "pluginMarket/getIndexes", "pluginMarket/setIndexes",
         )
         private val WINDOWS_DRIVE = Regex("^[A-Za-z]:[\\\\/].*")
         private val ENV_NAME = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
@@ -985,5 +1016,6 @@ class DeviceTypertBridge(private val context: Context) {
         private const val MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
         private const val MAX_SEARCH_OUTPUT_BYTES = 256 * 1024
         private const val MAX_PREVIEW_CHARS = 2_000
+        private const val MAX_MARKET_INDEXES = 64
     }
 }
