@@ -19,7 +19,8 @@ package ai.deepseek.dsh.android.host
  *
  * 与 [SwipeSidebarScript] 共存：
  * - 两者都是 document 上的 passive 监听，都不 preventDefault。
- * - 折叠态屏幕左边缘 28px、展开态侧栏右边缘 30px 与抽屉遮罩范围归侧栏手势，本脚本不接。
+ * - 折叠态屏幕左边缘、展开态侧栏右边缘与抽屉遮罩范围归侧栏手势，本脚本不接；
+ *   阈值从 __DSH_SIDEBAR_SWIPE_ZONE__ 读取（SwipeSidebarScript 先注入），避免硬编码漂移。
  * - 多指（缩放等）任一方都作废。
  */
 object TouchContextMenuScript {
@@ -55,15 +56,18 @@ object TouchContextMenuScript {
       '[data-modal],[data-popover],[class*="XgL0oq_menu"],[data-side="sidebar"],[data-side="rightbar"]');
   }
 
-  // 侧栏手势专属区域（与 SwipeSidebarScript 的阈值保持一致）。
+  // 侧栏手势专属区域：阈值取 SwipeSidebarScript 暴露的共享值，避免两边漂移。
   // 左边缘起步归侧栏；展开态侧栏右边缘与抽屉遮罩也归侧栏。
+  var _zone = window.__DSH_SIDEBAR_SWIPE_ZONE__ || {};
+  var SWIPE_OPEN_EDGE = _zone.openEdge || 48;
+  var SWIPE_CLOSE_EDGE = _zone.closeEdge || 36;
   function sidebarOwns(x, y) {
     try {
-      if (document.querySelector('[data-sidebar-collapsed]')) return x <= 28;
+      if (document.querySelector('[data-sidebar-collapsed]')) return x <= SWIPE_OPEN_EDGE;
       var col = document.querySelector('[class*="sidebarCol"]');
       if (col) {
         var r = col.getBoundingClientRect();
-        if (r.width > 0 && x >= r.right - 30 && x <= r.right + 2) return true;
+        if (r.width > 0 && x >= r.right - SWIPE_CLOSE_EDGE && x <= r.right + 2) return true;
       }
       var mask = document.querySelector('[data-sidebar-mask]');
       if (mask && visible(mask)) {
@@ -228,6 +232,7 @@ object TouchContextMenuScript {
     return {
       injected: true, longPressMs: LONG_PRESS_MS, moveTol: MOVE_TOL,
       clickSuppressMs: CLICK_SUPPRESS_MS, lastLongPressAt: lastLongPressAt,
+      swipeZone: { openEdge: SWIPE_OPEN_EDGE, closeEdge: SWIPE_CLOSE_EDGE },
       gestureActive: !!gesture, clickSuppressed: !!suppressHandler
     };
   };

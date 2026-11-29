@@ -793,7 +793,14 @@ class PluginAutoAdapter(
         val resolved = ArrayList<String>()
         val missing = ArrayList<String>()
         val visited = HashSet<String>(alreadyAvailable)
-        val bases = listOfNotNull(target.parentFile, File(target, "node_modules"), target.parentFile?.let { File(it, "node_modules") })
+        // 插件目录旁 / 插件目录内 node_modules / 父目录 node_modules / 工作区根 node_modules。
+        // 最后一项覆盖 `plugins/foo` 这类嵌套布局里 hoist 到工作区根的兄弟包。
+        val bases = listOfNotNull(
+            target.parentFile,
+            File(target, "node_modules"),
+            target.parentFile?.let { File(it, "node_modules") },
+            File(root, "node_modules"),
+        )
         for (dep in declaredDependencies(manifest)) {
             if (dep.isBlank() || !visited.add(dep) || isNativeDependency(dep) || dep in workerBuiltins) continue
             val dir = bases.map { File(it, dep) }.firstOrNull { it.isDirectory }
@@ -1569,21 +1576,48 @@ function __dshNativeStub(name) {
             patched += r.second
         }
         if ("/* dsh-android: body-adapter */" !in out) {
-            val fnRe = Regex("""function\s+(readJsonBody|readBody)\s*\([^)]*\)\s*\{[\s\S]*?\n\}""")
-            out = fnRe.replace(out) { m ->
-                patched++
-                val name = m.groupValues[1]
+            // 旧写法 `[\s\S]*?\n\}` 只认列 0 的 `}`：嵌套在对象/方法/effect 回调里的
+            // readBody 会让扫描一路吃到外层闭合（whale-widget 实测吞掉 `}); },` 与对象 `}`），
+            // 产生 `Unexpected end of input`。改为逐字符括号配平，只替换函数自身的范围，
+            // 并保留原缩进与 async 前缀；判断只依赖词法结构，不依赖插件名。
+            val fnRe = Regex("""([ \t]*)(async[ \t]+)?function\s+(readJsonBody|readBody)\s*\([^)]*\)\s*\{""")
+            val sb = StringBuilder()
+            var cursor = 0
+            while (true) {
+                val m = fnRe.find(out, cursor) ?: break
+                val prefix = if (m.range.first == 0) "" else
+                    out.substring(maxOf(0, m.range.first - 64), m.range.first).trimEnd()
+                if (prefix.isNotEmpty() && prefix.last() !in charArrayOf('=', ':', '(', '[', '{', ',', ';', '}')) {
+                    cursor = m.range.last + 1
+                    continue
+                }
+                val end = matchingBraceEnd(out, m.range.last)
+                if (end == null) {
+                    cursor = m.range.last + 1
+                    continue
+                }
+                val indent = m.groupValues[1]
+                val asyncPrefix = m.groupValues[2]
+                val name = m.groupValues[3]
                 val result = if (name == "readJsonBody") "body ? JSON.parse(body) : {}" else "body"
-                """/* dsh-android: body-adapter */
-function $name(req) {
-  return (async () => {
-    var chunks = [];
-    try { for await (var c of req) chunks.push(c); } catch (_) {}
-    var body = Buffer.concat(chunks).toString("utf8");
-    return $result;
-  })();
-}"""
+                val lines = listOf(
+                    "/* dsh-android: body-adapter */",
+                    "${asyncPrefix}function $name(req) {",
+                    "  return (async () => {",
+                    "    var chunks = [];",
+                    "    try { for await (var c of req) chunks.push(c); } catch (_) {}",
+                    "    var body = Buffer.concat(chunks).toString(\"utf8\");",
+                    "    return $result;",
+                    "  })();",
+                    "}",
+                )
+                sb.append(out, cursor, m.range.first)
+                sb.append(lines.joinToString("\n") { line -> if (line.isEmpty()) line else indent + line })
+                cursor = end + 1
+                patched++
             }
+            sb.append(out, cursor, out.length)
+            out = sb.toString()
         }
         return RewriteResult(out, patched)
     }
@@ -1882,6 +1916,76 @@ function dshAndroidAdaptWorkerRequest(entry) {
             count++
         }
         return out to count
+    }
+
+    /**
+     * 找到与 [open] 处 `{` 配对的 `}`（返回下标，含）。跳过字符串、模板串、
+     * 行/块注释与正则字面量，因此嵌套函数/对象里的 `}` 不会被误当成函数结束。
+     * 与 [matchingParen] 同源的轻量词法扫描，不引入 AST 依赖。
+     */
+    private fun matchingBraceEnd(source: String, open: Int): Int? {
+        if (open < 0 || open >= source.length || source[open] != '{') return null
+        var depth = 0
+        var quote: Char? = null
+        var escaped = false
+        var inLineComment = false
+        var inBlockComment = false
+        var lastSig: Char? = null
+        var i = open
+        while (i < source.length) {
+            val c = source[i]
+            val next = if (i + 1 < source.length) source[i + 1] else '\u0000'
+            if (inLineComment) {
+                if (c == '\n') { inLineComment = false; lastSig = c }
+                i++
+                continue
+            }
+            if (inBlockComment) {
+                if (c == '*' && next == '/') { inBlockComment = false; i += 2; continue }
+                i++
+                continue
+            }
+            if (quote != null) {
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == quote) { quote = null; lastSig = c }
+                i++
+                continue
+            }
+            if (c == '/' && next == '/') { inLineComment = true; i += 2; continue }
+            if (c == '/' && next == '*') { inBlockComment = true; i += 2; continue }
+            if (c == '/' && (lastSig == null || lastSig in "=([{,:;!?&|+-*%^~<>")) {
+                // 正则字面量（如 /}/g）：跳到结束斜杠与标志位，避免干扰括号深度。
+                var j = i + 1
+                var inClass = false
+                var closed = false
+                while (j < source.length) {
+                    val r = source[j]
+                    if (r == '\\') { j += 2; continue }
+                    if (r == '[') inClass = true
+                    else if (r == ']') inClass = false
+                    else if (r == '/' && !inClass) { j++; closed = true; break }
+                    else if (r == '\n') break
+                    j++
+                }
+                if (closed) {
+                    while (j < source.length && source[j].isLetter()) j++
+                    if (j - i > 2) { lastSig = '/'; i = j; continue }
+                }
+            }
+            when (c) {
+                '\'', '"', '`' -> { quote = c; i++; continue }
+                '{' -> { depth++; lastSig = c; i++ }
+                '}' -> {
+                    depth--
+                    if (depth == 0) return i
+                    lastSig = c
+                    i++
+                }
+                else -> { if (!c.isWhitespace()) lastSig = c; i++ }
+            }
+        }
+        return null
     }
 
     /** 找到与 [open] 处 `(` 配对的 `)`，跳过字符串、模板串与注释中的括号。 */

@@ -31,6 +31,8 @@ object TouchFeelScript {
 
   var CSS = '@media (pointer:coarse){' +
     // P0-1 通用按下反馈（filter 不改布局；disabled/aria-disabled 不亮）。
+    // 注意：务必保持 :active 限定——CDP 实测静止态 computed filter 必须为 none；
+    // 若把 brightness 误写成常驻样式，右下角模型按钮等控件会一直偏暗。
     'html[data-platform="android"] :is(button,[role="button"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],summary,a[href]):active:not(:disabled):not([aria-disabled="true"]){filter:brightness(.9)!important;}' +
     // P0-2A 命中区扩框。:where() 零优先级：已定位元素保留原 position，未定位的 static 元素补 relative。
     ':where(html[data-platform="android"]) :where([aria-label="增大字号"],[aria-label="减小字号"],[aria-label*="更多字体"],[class*="iconButton"],[class*="_arrow"],[class*="cardTitle"],[class*="_switch"],[class*="_close"],[class*="_expander"]){position:relative;}' +

@@ -20,10 +20,17 @@ object ModelPickerStyleScript {
 
   // 触发器：参考 App 内其他按钮（"选择工作区"/"标准模式"/"+"）的中性半透明风格。
   // 不用写死白色底 + 深色字——那样在暗色主题里是一块刺眼白胶囊。
-  // 中性灰半透明底在亮/暗主题下都可见；color:inherit 直接沿用 DSH 的主题文字色。
-  var triggerCSS = '[class*="XgL0oq_trigger"]{' +
+  //
+  // 关键点：必须用 [class~="XgL0oq_trigger"]（class 词匹配）而不是 *= 子串匹配。
+  // 子串匹配会连 .XgL0oq_triggerLabel / .XgL0oq_triggerEffort 一起命中，把按钮底色
+  // 重复刷到文字 span 上，暗色主题下整块胶囊比相邻按钮更暗、字也发灰。
+  //
+  // 颜色改用主题 token：亮色主题沿用 --dsw-alias-label-primary(#0f1115)，与原 inherit 一致；
+  // 暗色主题底改成半透明白（rgba(255,255,255,.14)）、描边提亮、文字近白(#f9fafb)，
+  // 并把 effort/chevron 上游的 caption 灰(#81858c)拉到同一亮度。
+  var triggerCSS = '[class~="XgL0oq_trigger"]{' +
     'background:rgba(127,127,127,0.16)!important;' +
-    'color:inherit!important;' +
+    'color:var(--dsw-alias-label-primary,#0f1115)!important;' +
     'border:1px solid rgba(127,127,127,0.22)!important;' +
     'border-radius:8px!important;' +
     // 触摸命中区：把 28px 高的胶囊补到 40px。用 border-box 保证 padding 不额外撑高；
@@ -32,6 +39,14 @@ object ModelPickerStyleScript {
     'padding:6px 8px!important;min-height:40px!important;box-sizing:border-box!important;margin-left:6px!important;' +
     'width:fit-content!important;min-width:0!important;max-width:none!important;' +
     'white-space:nowrap!important;flex:0 0 auto!important;}' +
+    // 子串选择器升级为词匹配后，effort 会回到上游 caption 灰；这里继续沿用按钮色，
+    // 保持亮色主题里"模型名 + High"同色，避免视觉回退。
+    '[class~="XgL0oq_trigger"] [class*="XgL0oq_triggerEffort"]{color:inherit!important;}' +
+    // 暗色主题：body[data-ds-dark-theme] 是上游主题开关（见 assets/index.html）。
+    'body[data-ds-dark-theme] [class~="XgL0oq_trigger"]{' +
+      'background:rgba(255,255,255,0.14)!important;border-color:rgba(255,255,255,0.22)!important;}' +
+    'body[data-ds-dark-theme] [class~="XgL0oq_trigger"] [class*="XgL0oq_chevron"]{' +
+      'color:inherit!important;}' +
     '[class*="XgL0oq_root"]{width:fit-content!important;min-width:0!important;}';
 
   // 只给模型菜单补白底/圆角。绝不能用通用 _59QN7a_surface（所有弹层都有），
