@@ -895,7 +895,13 @@ class LocalDshHost(private val context: Context) {
     }
 
     /** Worker 的全局 fetch 受 CORS 限制；同源 web_fetch 由宿主服务器端取回。 */
-    private fun serveWebFetch(socket: Socket, rawUrl: String?, sandboxMode: String? = null) {
+    private fun serveWebFetch(
+        socket: Socket, rawUrl: String?, sandboxMode: String? = null, requestedMaxBytes: String? = null,
+    ) {
+        // 默认保持原有 256 KiB；调用方可显式提高以读取完整的结构化索引，但服务端硬上限固定为 8 MiB。
+        val limit = requestedMaxBytes?.toLongOrNull()
+            ?.coerceIn(1L, WEBFETCH_MAX_BYTES.toLong())?.toInt()
+            ?: WEBFETCH_DEFAULT_MAX_BYTES
         val unrestricted = approvalPolicy.isFullAccess() || sandboxMode == "danger-full-access"
         val target = try {
             java.net.URL(rawUrl ?: "")
@@ -919,13 +925,27 @@ class LocalDshHost(private val context: Context) {
             val buffer = java.io.ByteArrayOutputStream()
             val chunk = ByteArray(8 * 1024)
             var total = 0
+            var truncated = false
             stream?.use { input ->
-                while (total < 256 * 1024) {
-                    val n = input.read(chunk, 0, minOf(chunk.size, 256 * 1024 - total))
+                while (total < limit) {
+                    val n = input.read(chunk, 0, minOf(chunk.size, limit - total))
                     if (n < 0) break
                     buffer.write(chunk, 0, n)
                     total += n
                 }
+                // 超过上限时不返回半截 JSON，让调用方明确知道源过大而不是格式无效。
+                truncated = total >= limit && input.read() != -1
+            }
+            if (truncated) {
+                val resp = JSONObject()
+                    .put("ok", false)
+                    .put("status", code)
+                    .put("url", target.toString())
+                    .put("error", "too-large")
+                    .put("bytes", total)
+                    .put("maxBytes", limit)
+                send(socket, 200, "application/json", resp.toString().toByteArray(Charsets.UTF_8))
+                return
             }
             val body = String(buffer.toByteArray(), Charsets.UTF_8)
             val resp = JSONObject()
@@ -1359,7 +1379,7 @@ class LocalDshHost(private val context: Context) {
                         method == "GET" && path == "/api/webfetch" -> {
                             if (!requireLocalToken(s, headerValue("X-Dsh-Local-Token"))) return
                             val q = parseQuery(rawPath)
-                            serveWebFetch(s, q["url"], q["sandboxMode"])
+                            serveWebFetch(s, q["url"], q["sandboxMode"], q["maxBytes"])
                             return
                         }
                         method == "GET" && path == "/api/pypi/raw" -> {
@@ -1965,6 +1985,9 @@ class LocalDshHost(private val context: Context) {
         /** 大资源单槽上限：vfs-image.tar.gz.bin 约 13.66 MB，16 MiB 可覆盖。 */
         private const val MAX_LARGE_ASSET_BYTES = 16 * 1024 * 1024
         private const val COMBINE_WRITE_BYTES = 64 * 1024
+        /** webfetch 默认仍只回 256 KiB；结构化索引源可显式提高，但上限固定为 8 MiB。 */
+        private const val WEBFETCH_DEFAULT_MAX_BYTES = 256 * 1024
+        private const val WEBFETCH_MAX_BYTES = 8 * 1024 * 1024
 
         /** 无需本机凭证的最小只读集合；其余一律视为提权 RPC。 */
         private val PUBLIC_RPCS = setOf(
