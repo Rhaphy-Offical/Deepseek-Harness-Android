@@ -7,14 +7,18 @@ package ai.deepseek.dsh.android.host
  * 本脚本在 capture 阶段接管该按钮，打开一个自绘浮层：
  * - 终端模拟器使用 MIT 许可的开源 xterm.js 6.0.0（UMD 资产 `assets/device-terminal/xterm.js`）
  *   与 @xterm/addon-fit（`assets/device-terminal/addon-fit.js`）；DSHA Web 客户端本身也打包了同版本。
- * - 输入按 xterm.js 官方 onData/write 模式接入一个行编辑器；回车后用
- *   `device.shell.exec` RPC（Kotlin DeviceTypertBridge → DeviceShell，与用户 shell 同一后端）执行，
- *   stdout/stderr 写回 xterm.js。
- * - cwd / export 的历史状态保存在页面内存中，作为命令前缀与 cwd 字段传给设备；
- *   `cd` / `export` / `unset` 因此能跨命令生效。
+ * - 首选**流式模式**：WebSocket `/api/terminal.ws?token=<localToken>` 连到 Kotlin 的
+ *   `TerminalStreamService`（常驻 `/system/bin/sh` 真进程，App UID）。xterm.js 的
+ *   `onData` 经行编辑器按整行写进 shell stdin，shell stdout/stderr 持续推回
+ *   `term.write()`；cwd / 变量由真 shell 进程保存，`cd` / `export` 原生生效，
+ *   读取 stdin 行的交互程序（python / sqlite3 REPL 等）可以连续多轮使用。
+ * - 流通道不可用（老 APK、token 缺失、WS 握手失败）时**降级**为原有行编辑器 +
+ *   `device.shell.exec` 单条 RPC 命令面板；cwd / export 保存在页面内存。
  *
- * 这不是真 PTY：没有 stdin 流、没有信号、没有交互式程序（vim/top/ssh），每条命令独立执行。
- * 浮层底部固定显示这一限制。
+ * 两种模式都不是 PTY：管道不是 tty，没有 isatty、没有前台进程组、没有信号、
+ * 没有窗口大小；依赖 tty 的 vim/top/ssh 无法按桌面语义工作，Ctrl+C 不能中断命令。
+ * 流式模式额外说明：page 侧本地回显与非 tty shell 配合工作，sed 风格的
+ * 行编辑（readline/ linenoise）不可用；自动提示符用输出空闲计时器近似。
  *
  * 接入方式见 `android/_tools/DEVICE_TERMINAL_PANEL.md`：需在 InjectedScripts.ALL 中用本脚本
  * 替换 TerminalPanelGuardScript.SCRIPT；删除 TerminalPanelGuardScript.kt。
@@ -30,10 +34,12 @@ object DeviceTerminalScript {
   var OVERLAY = 'dsh-device-terminal-overlay';
   var seq = 0;
   var st = {
-    term: null, fit: null, fallback: null, input: null,
+    term: null, fit: null, fallback: null, input: null, titleEl: null,
     cwd: '', home: '', oldcwd: '', env: {},
     line: '', cursor: 0, busy: false,
     history: [], hist: 0, resize: null, closing: false,
+    streamWs: null, streamSid: '', streamReady: false, streamTried: false,
+    promptTimer: null,
   };
 
   function isNewTerminalButton(el) {
@@ -123,6 +129,122 @@ object DeviceTerminalScript {
     if (!s || !/\n$/.test(s)) emit('\r\n');
   }
 
+  // ---- 流式模式：xterm.js onData ↔ WebSocket ↔ Kotlin TerminalStreamService ----
+
+  function streamOut(s) {
+    if (!s) return;
+    emit(String(s).replace(/\r?\n/g, '\r\n'));
+  }
+
+  function streamSend(data) {
+    var ws = st.streamWs;
+    if (!st.streamReady || !ws || ws.readyState !== 1 || !data) return false;
+    try {
+      ws.send(JSON.stringify({ type: 'input', data: String(data) }));
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function schedulePrompt() {
+    if (st.promptTimer) clearTimeout(st.promptTimer);
+    st.promptTimer = setTimeout(function () {
+      st.promptTimer = null;
+      if (st.streamReady && !st.closing) emit(promptText());
+    }, 260);
+  }
+
+  function fallbackToPanel() {
+    if (st.streamTried === 'panel' || st.closing || !st.term) return;
+    st.streamTried = 'panel';
+    st.streamReady = false;
+    if (st.promptTimer) { clearTimeout(st.promptTimer); st.promptTimer = null; }
+    var ws = st.streamWs; st.streamWs = null;
+    if (ws) { try { ws.close(); } catch (e) {} }
+    if (st.titleEl) st.titleEl.textContent = '设备终端 · 命令面板';
+    out('\x1b[33m[流式通道不可用，已退回单条命令模式]\x1b[0m\r\n');
+    deviceExec('pwd', '').then(function (r) {
+      st.home = (r.stdout || '').trim() || '';
+      st.cwd = st.home; prompt();
+    }).catch(function (e) {
+      out('\x1b[31m' + e.message + '\x1b[0m\r\n'); prompt();
+    });
+  }
+
+  function startStream() {
+    var token = window.__DSH_LOCAL_TOKEN__ || window.__DSH_DEVICE_TOKEN__ || '';
+    if (!token || !window.WebSocket) return false;
+    st.streamTried = 'stream';
+    var scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    var url = scheme + location.host + '/api/terminal.ws?token=' + encodeURIComponent(token);
+    var ws;
+    try { ws = new WebSocket(url); } catch (e) { return false; }
+    st.streamWs = ws;
+    var guard = setTimeout(function () {
+      if (!st.streamReady && !st.closing) fallbackToPanel();
+    }, 5000);
+    ws.onopen = function () {
+      try { ws.send(JSON.stringify({ type: 'open' })); }
+      catch (e) { fallbackToPanel(); }
+    };
+    ws.onmessage = function (ev) {
+      var m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.type === 'ready') {
+        clearTimeout(guard);
+        st.streamSid = m.sid || '';
+        st.streamReady = true;
+        if (st.titleEl) st.titleEl.textContent = '设备终端 · 流式 shell';
+        streamOut('\x1b[1;36mDSH 设备终端\x1b[0m\r\n');
+        emit(promptText());
+        if (st.term) st.term.focus();
+      } else if (m.type === 'output') {
+        streamOut(m.data);
+        schedulePrompt();
+      } else if (m.type === 'ended') {
+        st.streamReady = false;
+        streamOut('\r\n[shell 已结束]\r\n');
+      } else if (m.type === 'error') {
+        streamOut('\r\n[stream] ' + (m.message || '未知错误') + '\r\n');
+      }
+    };
+    ws.onerror = function () { if (!st.streamReady) fallbackToPanel(); };
+    ws.onclose = function () {
+      clearTimeout(guard);
+      if (st.closing) return;
+      if (st.streamReady) {
+        st.streamReady = false;
+        streamOut('\r\n[流式连接已断开，已退回命令面板]\r\n');
+      }
+      fallbackToPanel();
+    };
+    return true;
+  }
+
+  // 复用与命令面板相同的行编辑器（回显/退格/历史），但回车交给真 shell：
+  // 一行完整写入 stdin。非 tty 管道没有行规程，逐字符转发会让退格变成字面量，
+  // 因此这里采用行缓冲；读取 stdin 行的交互程序（python/sqlite3 REPL 等）仍可用。
+  function streamSubmit(command) {
+    var trimmed = String(command || '').trim();
+    if (st.history.length === 0 || st.history[st.history.length - 1] !== trimmed) st.history.push(trimmed);
+    st.hist = st.history.length;
+    emit('\r\n');
+    if (!trimmed) { emit(promptText()); return; }
+    streamSend(command + '\n');
+    var cd = /^cd(?:\s+(.*))?$/.exec(trimmed);
+    if (cd) {
+      var arg = (cd[1] || '').trim();
+      var target;
+      if (!arg || arg === '~') target = st.home || '';
+      else if (arg === '-') target = st.oldcwd || '';
+      else if (arg.charAt(0) === '/') target = normalizePath(arg);
+      else target = normalizePath((st.cwd || st.home || '') + '/' + arg);
+      st.oldcwd = st.cwd; st.cwd = target;
+    }
+    // 非 tty shell 不打印 PS1：用输出空闲计时器近似提示符。
+    schedulePrompt();
+  }
+
+  function onStreamData(data) { handleInput(data, streamSubmit); }
+
   function envPrefix() {
     var keys = Object.keys(st.env);
     var prefix = '';
@@ -171,7 +293,7 @@ object DeviceTerminalScript {
     if (command === '') { emit('\r\n'); prompt(); return; }
     if (command === 'clear') { if (st.term) st.term.clear(); else if (st.fallback) st.fallback.textContent = ''; prompt(); return; }
     if (command === 'help') {
-      out('\r\n设备 shell（非交互 PTY）。内建：cd [路径] / export 名称=值 / unset 名称 / history / clear / exit\r\n');
+      out('\r\n设备 shell。内建：cd [路径] / export 名称=值 / unset 名称 / history / clear / exit\r\n');
       out('其它命令交给 device.shell.exec 执行；每条命令单独运行，无 stdin 流与信号。\r\n');
       prompt(); return;
     }
@@ -217,14 +339,17 @@ object DeviceTerminalScript {
     });
   }
 
-  function onData(data) {
+  function onData(data) { handleInput(data, runCommand); }
+
+  /** 行编辑器主体：submit(command) 决定把整行交给命令面板还是真 shell stdin。 */
+  function handleInput(data, submit) {
     if (st.busy || st.closing || !data) return;
     for (var i = 0; i < data.length; i++) {
       var code = data.charCodeAt(i);
       if (code === 13) {
         var command = st.line;
         st.line = ''; st.cursor = 0; st.hist = st.history.length;
-        runCommand(command);
+        submit(command);
         return;
       }
       if (code === 3) { emit('^C\r\n'); setLine('', 0); return; }
@@ -305,7 +430,7 @@ object DeviceTerminalScript {
     });
     row.appendChild(input); host.appendChild(pre); host.appendChild(row);
     st.fallback = pre; st.input = input;
-    emit('\x1b[1;36mDSH 设备终端\x1b[0m（xterm.js 资产缺失，已退回纯文本模式）\r\n');
+    emit('\x1b[1;36mDSH 设备终端\x1b[0m\r\n');
     deviceExec('pwd', '').then(function (r) {
       st.home = (r.stdout || '').trim() || '';
       st.cwd = st.home; prompt();
@@ -326,25 +451,28 @@ object DeviceTerminalScript {
     term.open(host);
     if (st.fit) { try { st.fit.fit(); } catch (e) { /* 容器尚未布局时忽略，resize 事件会重试 */ } }
     st.term = term;
-    term.onData(onData);
+    term.onData(function (d) { if (st.streamReady) onStreamData(d); else onData(d); });
     st.resize = function () { if (st.fit && !st.closing) { try { st.fit.fit(); } catch (e) {} } };
     window.addEventListener('resize', st.resize);
-    out('\x1b[1;36mDSH 设备终端\x1b[0m\r\n');
-    deviceExec('pwd', '').then(function (r) {
-      st.home = (r.stdout || '').trim() || '';
-      st.cwd = st.home; prompt();
-    }).catch(function (e) {
-      out('\x1b[31m' + e.message + '\x1b[0m\r\n'); prompt();
-    });
+    // 优先连真 shell 流；连接/握手失败由 fallbackToPanel() 降级到单条 RPC 命令面板。
+    if (!startStream()) fallbackToPanel();
   }
 
   function close() {
     st.closing = true;
+    if (st.promptTimer) { clearTimeout(st.promptTimer); st.promptTimer = null; }
+    var ws = st.streamWs; st.streamWs = null;
+    if (ws) {
+      try { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'close' })); } catch (e) {}
+      try { ws.close(); } catch (e) {}
+    }
+    st.streamReady = false; st.streamSid = ''; st.streamTried = false;
     if (st.resize) { window.removeEventListener('resize', st.resize); st.resize = null; }
     if (st.term) { try { st.term.dispose(); } catch (e) {} st.term = null; }
     var overlay = document.getElementById(OVERLAY);
     if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
     st.fallback = null; st.input = null; st.fit = null; st.busy = false;
+    st.titleEl = null;
     st.line = ''; st.cursor = 0; st.closing = false;
   }
 
@@ -363,7 +491,8 @@ object DeviceTerminalScript {
     var header = document.createElement('div');
     header.style.cssText = 'display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.12);font:600 14px/1.4 system-ui,sans-serif;';
     var title = document.createElement('span');
-    title.textContent = '设备终端 · device shell';
+    title.textContent = '设备终端 · 连接中…';
+    st.titleEl = title;
     header.appendChild(title);
     var spacer = document.createElement('span'); spacer.style.flex = '1'; header.appendChild(spacer);
     var closeButton = document.createElement('button');

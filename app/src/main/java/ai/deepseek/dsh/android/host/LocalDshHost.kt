@@ -27,6 +27,10 @@ import java.util.concurrent.atomic.AtomicLong
 class LocalDshHost(private val context: Context) {
 
     private val shell = DeviceShell(context)
+    /** 流式终端会话表：WebSocket 端点 /api/terminal.ws 使用；页面关闭浮层或宿主停止时统一清理。 */
+    private val terminalStreams by lazy {
+        TerminalStreamService(shell.appHome().let { java.io.File(it) }.takeIf { it.isDirectory })
+    }
     /** 回环 RPC 的本地凭证：仅本机 WebView 页面通过注入脚本携带，阻断同设备其它 app 调用提权接口。 */
     private val localToken: String by lazy {
         val f = java.io.File(context.filesDir, "dsh-local-token")
@@ -783,6 +787,7 @@ class LocalDshHost(private val context: Context) {
         running.set(false)
         try { server?.close() } catch (_: Exception) {}
         sseSockets.forEach { try { it.close() } catch (_: Exception) {} }
+        terminalStreams.closeAll()
         // 合并写的后台线程不在 pool 内；退出前把最后一批状态落盘，避免丢事件。
         engine.flushState()
         pool.shutdownNow()
@@ -1202,6 +1207,12 @@ class LocalDshHost(private val context: Context) {
                                 // 但提权 RPC 仍需 token，见下面的 resolve 包装。
                                 send(s, 403, "text/plain", "forbidden origin".toByteArray())
                             } else {
+                                // WebSocket 握手不能带自定义请求头，流式终端改用 ?token= 门禁；
+                                // 必须在 101 之前拒绝，否则等于先升级再补 401。
+                                if (path == "/api/terminal.ws" && parseQuery(rawPath)["token"] != localToken) {
+                                    send(s, 401, "text/plain", "unauthorized".toByteArray())
+                                    return
+                                }
                                 val out = s.getOutputStream()
                                 val response = buildString {
                                     append("HTTP/1.1 101 Switching Protocols\r\n")
@@ -1217,6 +1228,7 @@ class LocalDshHost(private val context: Context) {
                                     // 0.1.1 Web 客户端实际用 WebSocket 接收两条事件流。
                                     "/api/events.mux" -> serveEventWebSocket(s, out, "mux")
                                     "/api/events.host" -> serveEventWebSocket(s, out, "host")
+                                    "/api/terminal.ws" -> TerminalSocket(s, input, out, terminalStreams).run()
                                     else -> {
                                         // WebSocket 握手不能自定义头部；旧实现让任意
                                         // 127.0.0.1 连接绕过 token 直接调 device.shell.exec。
