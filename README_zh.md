@@ -106,6 +106,10 @@ adb install -r app-debug.apk
 
 授予所需权限、在应用内选择工作区目录，并在 **设置 → 模型** 填入 API Key。
 
+## 设备本机编译 APK
+
+DSHA 可**在设备本机编译并安装 APK**——无需 PC 或远程构建机。AI 能把 Java 源码写进工作区，用内置工具链（Termux aapt2 + ECJ/D8/apksigner，约 33MB）编译出可运行 APK，通过 `dev.*` / codegen 工具调用。这让 DSHA 成为一个自包含的移动开发环境，而不只是 DSH 运行时。详见 `docs/APK_BUILD_TOOLCHAIN.md`。
+
 ## 仓库内容
 
 - `app/src/main/java` — Kotlin 宿主、桥接、设备工具、通用插件适配器、恢复 UI
