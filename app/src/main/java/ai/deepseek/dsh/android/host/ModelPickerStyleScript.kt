@@ -14,11 +14,18 @@ object ModelPickerStyleScript {
   if (window.__DSH_MODEL_PICKER_STYLE__) return;
   window.__DSH_MODEL_PICKER_STYLE__ = true;
   var CSS = '[class*="XgL0oq_trigger"]{' +
-    'background:rgba(235,238,242,0.9)!important;' +
+    'background:rgba(255,255,255,0.95)!important;' +
+    'color:#0F1115!important;' +
     'border:1px solid rgba(0,0,0,0.06)!important;' +
     'border-radius:8px!important;' +
     'padding:2px 8px!important;' +
-    'margin-left:6px!important;}';
+    'margin-left:6px!important;}' +
+    // 弹出的模型菜单：Android WebView 下 surface 背景 token 解析为空导致文字裸奔。
+    // 只补背景/边框/阴影，不改 height/min-height —— 弹出层用绝对定位，强制尺寸会让内容飘出框外。
+    '[class*="XgL0oq_menu"],[class*="_59QN7a_surface"]{' +
+    'background:#ffffff!important;' +
+    'border:1px solid rgba(0,0,0,0.08)!important;' +
+    'box-shadow:0 8px 24px rgba(0,0,0,0.12)!important;}';
   try {
     var s = document.createElement('style');
     s.setAttribute('data-dsh-model-picker-style', '');
