@@ -158,6 +158,15 @@ class DesktopBridge(
                 resolve(id, JSONObject().put("ok", ok).put("preset", presetGet()))
             }
             "approval.preset.list" -> resolve(id, JSONObject().put("ok", true).put("presets", presetList()))
+            // latest_reminder：可选的用户元信息标记。默认关闭；开启后同步给预览 Worker。
+            "latestReminder.get" -> resolve(id, JSONObject()
+                .put("enabled", ai.deepseek.dsh.android.host.LatestReminderPrefs.isEnabled(context)))
+            "latestReminder.set" -> {
+                val enabled = payload.optBoolean("enabled", false)
+                ai.deepseek.dsh.android.host.LatestReminderPrefs.setEnabled(context, enabled)
+                runCatching { host?.syncLatestReminderSetting(enabled) }
+                resolve(id, JSONObject().put("ok", true).put("enabled", enabled))
+            }
             "device.permissions.status" -> resolve(id, permissionStatus())
             "device.permissions.request" -> {
                 val which = payload.optString("permission", "")

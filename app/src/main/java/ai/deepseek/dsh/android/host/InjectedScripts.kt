@@ -19,6 +19,8 @@ package ai.deepseek.dsh.android.host
  * - PerfFix.SCRIPT：CSS containment + 显式共享节流 observer API（rAF + debounce + Set 去重），
  *   不改动任何既有 observer 的行为，UiLayoutFix 的同步菜单定位保持不变。
  * - UiLayoutFix.SCRIPT：仅修正 portaled 菜单定位，不改设置页内容。
+ * - LatestReminderUiScript.SCRIPT：在「设备权限」面板追加 latest_reminder 可选开关；
+ *   独立注入，不修改 INJECT_BRIDGE_JS 主体，避免与悬浮窗脚本冲突。
  *
  * LoadingUiScript.SCRIPT 不在这里拼接：它必须在 document-start 注入才能覆盖启动黑屏，
  * 由 MainActivity 单独通过 addDocumentStartJavaScript 注册（与设置页无关）。
@@ -38,6 +40,7 @@ object InjectedScripts {
             PluginFetchBridgeScript.SCRIPT + "\n" +
             ai.deepseek.dsh.android.MainActivity.INJECT_BRIDGE_JS + "\n" +
             BrandingScript.SCRIPT + "\n" +
+            ModelPickerStyleScript.SCRIPT + "\n" +
             LoginScript.SCRIPT + "\n" +
             PreviewAutoStartScript.CAPTURE_SCRIPT + "\n" +
             PluginInstallScript.SCRIPT + "\n" +
@@ -46,6 +49,7 @@ object InjectedScripts {
             ai.deepseek.dsh.android.host.PerfFix.SCRIPT + "\n" +
             UiLayoutFix.SCRIPT + "\n" +
             SettingsScrollFix.SCRIPT + "\n" +
+            LatestReminderUiScript.SCRIPT + "\n" +
             PythonRuntimeScript.SCRIPT + "\n" +
             "})();"
     }

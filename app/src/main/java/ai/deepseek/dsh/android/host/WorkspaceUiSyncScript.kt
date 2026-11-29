@@ -39,10 +39,45 @@ object WorkspaceUiSyncScript {
     var s = String(p || '').replace(/\/+$/, '');
     return s.slice(s.lastIndexOf('/') + 1) || s;
   }
-  function safeName(s) {
-    return String(s).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60) || 'workspace';
+  // 工作区目录名必须跨启动稳定且唯一：旧实现把中文等全部替换成 '_'，纯中文目录会变成
+  // '/dsh/_'，重启后该 VFS 目录不存在，session 持久化的 working-directory 就失效。
+  // ASCII 合法字符原样保留（兼容已有 /dsh/<英文名>），其余字符按 UTF-16 code unit
+  // 编码成定长 '_uXXXX'，再附一个基于完整真实路径的确定性短哈希：
+  //  - 中文/非法字符不再坍缩成 '_'，且同名不同父目录也能区分；
+  //  - 超长名字截断后哈希仍来自完整路径，避免碰撞；
+  //  - 总长 <= 60，与 VFS 目录名上限一致。
+  function hash32(s) {
+    var h = 0x811c9dc5 >>> 0;
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return ('00000000' + h.toString(16)).slice(-8);
+  }
+  function safeName(s, fullPath) {
+    var raw = String(s || '') || 'workspace';
+    var encoded = '';
+    var escaped = false;
+    for (var i = 0; i < raw.length; i++) {
+      var c = raw.charAt(i), code = raw.charCodeAt(i);
+      if (/[A-Za-z0-9._-]/.test(c)) encoded += c;
+      else { encoded += '_u' + ('0000' + code.toString(16)).slice(-4); escaped = true; }
+    }
+    if (encoded === '.' || encoded === '..') {
+      encoded = '_u002e' + (encoded.length === 2 ? '_u002e' : '');
+      escaped = true;
+    }
+    var truncated = encoded.length > 60;
+    if (escaped || truncated) {
+      var suffix = '_h' + hash32(String(fullPath || raw)).slice(0, 6);
+      if (encoded.length + suffix.length > 60) encoded = encoded.slice(0, 60 - suffix.length);
+      encoded += suffix;
+    }
+    return encoded.slice(0, 60) || 'workspace';
   }
   function isReal(p) { return /^\/(storage|sdcard)\//.test(String(p || '')); }
+  // 供重启恢复逻辑复用（同一 document-start 脚本内的另一个 IIFE）。
+  window.__DSH_WS_NAME_FNS__ = { basename: basename, safeName: safeName, isReal: isReal };
 
   function wrap(t) {
     if (!t || typeof t.fetch !== 'function' || t.__dshWsUiSync) return t;
@@ -85,6 +120,21 @@ object WorkspaceUiSyncScript {
     t.fetch = function (input, init) {
       var url = typeof input === 'string' ? input : (input && input.url);
       var u = String(url || '');
+      // 带页面前缀的 /api/*（如 /preview-app/preview.html/api/present.host）归一化后再发，
+      // 否则 Worker tunnel 把前缀当路由段 → 404/204（交付物面板报"无法读取主机桌面信息"）。
+      try {
+        var abs = new URL(u, location.href);
+        var basePath = location.pathname.replace(/\/$/, '') + '/';
+        if (abs.origin === location.origin && abs.pathname.indexOf(basePath) === 0) {
+          var rest = abs.pathname.slice(basePath.length);
+          if (rest.indexOf('api/') === 0) {
+            var normalized = '/api/' + rest.slice(4) + abs.search;
+            var next = (typeof input === 'string') ? normalized
+              : new Request(new URL(normalized, location.origin), input);
+            return orig.call(this, next, init);
+          }
+        }
+      } catch (e) {}
       if (u.indexOf('workspace/create') < 0 || !init || typeof init.body !== 'string') {
         return orig.apply(this, arguments);
       }
@@ -95,7 +145,7 @@ object WorkspaceUiSyncScript {
       if (!isReal(path)) return orig.apply(this, arguments);
 
       var title = basename(path);
-      var name = safeName(title);
+      var name = safeName(title, path);
       var vfsPath = '/dsh/' + name;
       LOG.push('sync ' + path + ' -> ' + vfsPath);
 
@@ -134,8 +184,68 @@ object WorkspaceUiSyncScript {
   Object.defineProperty(window, '__DSH_TRANSPORT__', {
     configurable: true,
     get: function () { return val; },
-    set: function (t) { val = wrap(t); }
+    set: function (t) { val = wrap(t); if (window.__DSH_WS_RESTORE_NOW__) window.__DSH_WS_RESTORE_NOW__(); }
   });
+})();
+
+/**
+ * 重启后恢复：Worker VFS 的 /dsh/<name> 在应用重启后可能不存在，而 session 仍持久化着
+ * 这个 working-directory（旧版纯中文名会坍缩成 /dsh/_，于是报 ENOENT）。页面就绪后
+ * 用权威的 SAF 当前目录重新算出同一个确定性 VFS 路径并 mkdir；对 ASCII 目录名是幂等的，
+ * 不改变已有会话。
+ */
+(function () {
+  if (window.__DSH_WS_RESTORE__) return;
+  window.__DSH_WS_RESTORE__ = true;
+  var LOG = window.__DSH_WS_RESTORE_LOG__ = [];
+  var FNS = window.__DSH_WS_NAME_FNS__ || {};
+  var basename = FNS.basename, safeName = FNS.safeName, isReal = FNS.isReal;
+  var fired = false;
+
+  function pvfsCall(method, payload) {
+    var t = window.__DSH_TRANSPORT__;
+    if (!t || typeof t.fetch !== 'function') return Promise.resolve(null);
+    var msg = { type: 'client-request', rpcId: 'r-' + Math.random(), method: method, payload: payload };
+    return t.fetch('api/' + method, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(msg)
+    }).then(function (r) { return r.json(); }).catch(function () { return null; });
+  }
+  function kotlinList() {
+    var msg = { type: 'client-request', rpcId: 'rl-' + Math.random(), method: 'host.workspace.list', payload: {} };
+    return fetch('/api/host.workspace.list', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-Dsh-Local-Token': window.__DSH_LOCAL_TOKEN__ || '' },
+      body: JSON.stringify(msg)
+    }).then(function (r) { return r.json(); }).catch(function () { return null; });
+  }
+  function ensure() {
+    if (fired || !window.__DSH_LOCAL_TOKEN__ || !basename || !safeName || !isReal) return;
+    fired = true;
+    return kotlinList().then(function (j) {
+      var v = j && j.result && j.result.value;
+      var list = (v && v.workspaces) || [];
+      var path = v && v.path;
+      if (!list.length || !isReal(path)) { LOG.push('skip ' + path + ' n=' + list.length); return; }
+      var name = safeName(basename(path), path);
+      LOG.push('ensure ' + path + ' -> /dsh/' + name);
+      return pvfsCall('directoryPicker/createDirectory', { args: { path: '/dsh', name: name } })
+        .then(function (r) {
+          LOG.push('mkdir ' + (r && r.result && r.result.ok));
+          // 旧版纯中文名曾坍缩成 /dsh/_：已持久化的 session 仍以它为 cwd。
+          // 同时建一个空的兼容目录，避免重启后 realpath('/dsh/_') 报 ENOENT；
+          // 新工作区一律使用上面的确定性唯一路径。
+          return pvfsCall('directoryPicker/createDirectory', { args: { path: '/dsh', name: '_' } });
+        })
+        .then(function (r) { LOG.push('legacy-mkdir ' + (r && r.result && r.result.ok)); });
+    }).catch(function (e) { LOG.push('err ' + String(e)); });
+  }
+  window.__DSH_WS_RESTORE_NOW__ = ensure;
+  function poll(tries) {
+    if (window.__DSH_TRANSPORT__ && window.__DSH_LOCAL_TOKEN__) { ensure(); return; }
+    if (tries <= 0) return;
+    setTimeout(function () { poll(tries - 1); }, 200);
+  }
+  poll(150);
 })();
 
 /**
@@ -151,8 +261,11 @@ object WorkspaceUiSyncScript {
   var LOG = window.__DSH_NATIVE_PICK_ENTRY_LOG__ = [];
 
   function isAdd(el) {
+    // 侧栏 (+) 用 aria-label="添加工作区"；主界面（对话空白页的「选择工作区」菜单）
+    // 里的同功能项只有文本 "添加工作区…"（role=menuitem，无 aria-label）。两者都要拦。
     var a = el && el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || '');
-    return /添加工作区|add workspace/i.test(String(a));
+    var t = el && el.textContent ? el.textContent : '';
+    return /添加工作区|add workspace/i.test(String(a)) || /^\s*(添加工作区|add workspace)\s*[….\.]?\s*$/i.test(String(t));
   }
   // Kotlin 端 SAF 授权完成后，host.workspace.list.path 是权威的当前真实目录。
   function currentPath() {
@@ -198,8 +311,10 @@ object WorkspaceUiSyncScript {
     if (!btn || !isAdd(btn)) return;
     var picker = window.__DSH_DIRECTORY_PICKER__;
     if (!picker || typeof picker.pick !== 'function') return;
-    LOG.push('click ' + (btn.getAttribute('aria-label') || ''));
+    LOG.push('click ' + (btn.getAttribute('aria-label') || btn.textContent || ''));
     ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation();
+    // 菜单项被拦截后 React 的 onSelect 不会执行，菜单会留在屏幕上；用 Escape 关掉它。
+    try { btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })); } catch (e) {}
     var fns = appFns();
     var before = null;
     // 原生 pick() 的桥响应在部分 OEM 上会迟到/为空；轮询 Kotlin 的权威当前目录，

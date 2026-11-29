@@ -71,6 +71,19 @@
 - 修复：新增 host/DirectoryPickerEarlyScript.kt，用 document-start（setOf("*") 主世界）提前注入 `__DSH_DIRECTORY_PICKER__`，pick() 延迟等 __DSH_POST__ 就绪并复用它调 directory.pick。真机：点添加工作区现在弹出系统原生 SAF（Redmi Pad SE 根目录全部真实文件夹），且直接打开在根目录。
 - 构建 `_build_dirpicker_early.log`，基线工作区 aaaaa。
 
+# 2026-11-29 present.host 前缀归一化修复（待统一构建）
+- 用户反馈主界面显示"无法读取主机桌面信息"。根因：dsh-client-ui-deliverables 插件经 document.baseURI 请求 `/preview-app/preview.html/api/present.host`，Kotlin 宿主只认 `/api/present.host`，带前缀的返回 204 空响应 → 插件 JSON 解析失败 → host='error' → 显示 hostError 文案。CDP 实测：/api/present.host=200 合法 JSON，带前缀=204 空。
+- 修复：PluginFetchBridgeScript.fetch wrapper 开头检测带 PAGE_ROUTE_PREFIX 的 api/ 路径，归一化为 /api/... 后走原生 fetch（宿主路由），不进 tunnel。对所有带页面前缀的 /api/* 生效（普适）。待统一 Kotlin 构建生效。
+
+# 2026-11-29 审批文案 + 模型框样式源码修复（待统一构建）
+- 审批文案：改上游 `packages/experimental/webworker-runtime/src/client/android-context.ts` line 32/39：never=不弹窗非拒绝；完全权限直接放行、工作区内修改按 sandbox；只有显式 APPROVAL_REJECTED 才算拒绝；prompt 缺失=策略放行而非拒绝；提示调 approval_status 读当前 preset 而非假设 standard。需重建 preview 产物（build:artifacts）才生效。
+- 模型框背景：新增 host/ModelPickerStyleScript.kt，注入 CSS 给 `.XgL0oq_trigger` 补浅灰胶囊背景（透明→rgba(235,238,242,0.9)+border+radius），拼入 InjectedScripts.ALL。需 Kotlin 构建生效。
+- 两项均已改源码，等悬浮窗/工作区 agent 完成后统一 build:artifacts + assembleDebug + 真机验证。
+
+# 2026-11-29 新增待办定位（审批文案 + 模型框样式）
+- 审批"从不询问"误导：系统提示 `packages/experimental/webworker-runtime/src/client/android-context.ts:32` 写 "DSH never policy means full access rejects every explicit approval ask" —— AI 理解为"所有权限被拒"。实际 never=不弹窗，完全权限下直接放行。真机截图显示 AI 已自我纠偏（"之前那句会被自动拒绝是从系统提示过度推断，撤回"），但源头文案仍应改。修复需改该 ts + 重建 preview 产物（bootstrap bundle），非 Kotlin 简单改动。
+- 模型框少背景框：右下角 `.XgL0oq_trigger`（DeepSeek-V4.1-Flash High）computed style 为 background:transparent / border:none；左边"完全权限"`.XgL0oq` 同类也是透明（上游设计）。用户希望模型框有独立背景胶囊。可用注入 CSS 补（轻量），待两个 agent 完成后处理避免冲突。
+
 # 2026-11-28 工作区选择真机澄清（报告 WORKSPACE_SELECT_GUIDE.md）
 - 用户反馈"不能选 aaaaa 以外"——真机验证结论：**可以选**，多工作区链路通过。SAF 打开默认停在 aaaaa，需点顶部面包屑「Redmi Pad SE」回根才能看到其它目录；选中自建普通目录 dsh-test → 系统授权弹窗 → 允许 → 工作区列表新增并切换，device.fs.write 在 dsh-test 成功（设备文件确认）。
 - 关键限制：MIUI/Android 11+ 把 Download/Documents/DCIM/Android 等标为敏感目录，SAF 显示"无法使用此文件夹"且按钮灰色——是系统隐私限制，非 DSHA 问题；解决办法是新建普通目录（如 my-work）再选。

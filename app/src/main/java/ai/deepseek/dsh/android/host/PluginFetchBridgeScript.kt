@@ -61,7 +61,26 @@ object PluginFetchBridgeScript {
     return null;
   }
 
+  // 带页面前缀的同源 API 路径归一化："/preview-app/preview.html/api/xxx" → "/api/xxx"。
+  // DSH 插件/交付物按 document.baseURI 拼路由；Kotlin 宿主只认无前缀 /api/*。
+  function normalizePrefixedApi(raw) {
+    try {
+      var u = new URL(String(raw || ''), location.href);
+      if (u.origin === location.origin && u.pathname.indexOf(PAGE_ROUTE_PREFIX) === 0) {
+        var rest = u.pathname.slice(PAGE_ROUTE_PREFIX.length);
+        if (rest.indexOf('api/') === 0) return '/api/' + rest.slice(4) + u.search;
+      }
+    } catch (e) {}
+    return null;
+  }
   window.fetch = function (input, init) {
+    // window.fetch 也归一化带页面前缀的 API，走原生宿主路由（不进 tunnel）。
+    var normalized = normalizePrefixedApi(typeof input === 'string' ? input : (input && input.url) || '');
+    if (normalized !== null) {
+      var args = Array.prototype.slice.call(arguments);
+      args[0] = normalized;
+      return originalFetch.apply(this, args);
+    }
     var path = pluginPath(input, location.href);
     if (path === null) return originalFetch.apply(this, arguments);
     var transport = window.__DSH_TRANSPORT__;

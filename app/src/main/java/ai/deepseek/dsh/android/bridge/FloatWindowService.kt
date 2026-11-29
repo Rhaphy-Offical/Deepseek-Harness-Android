@@ -27,6 +27,8 @@ import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -63,26 +65,23 @@ class FloatWindowService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pollThread: HandlerThread? = null
     private var pollHandler: Handler? = null
+    private var chatAdapter: FloatChatAdapter? = null
+    private var lastHistoryFetchMs = 0L
+    private var lastWakeMs = 0L
 
     private val pollRunnable = object : Runnable {
         override fun run() {
             val (ok, value) = rpc(this@FloatWindowService, "ui.progress.get", JSONObject())
             var title: String
-            var phase: String
-            var detail: String
+            var busy: Boolean
             if (ok) {
                 val sid = value.optString("sessionId").ifBlank { null }
                 if (sid != null) lastSessionId = sid
                 title = value.optString("title")
-                phase = value.optString("phase")
-                detail = value.optString("detail")
-                var busy = value.optBoolean("busy")
+                busy = value.optBoolean("busy")
                 // preview 模式下 Worker 会话与 Kotlin 引擎会话是两份存储；用页面推送的
                 // 当前会话快照覆盖，悬浮窗才显示用户实际在用的最新会话。
-                val preview = try {
-                    getSharedPreferences("dsh_android", Context.MODE_PRIVATE)
-                        .getBoolean("use_preview_host", true)
-                } catch (_: Exception) { true }
+                val preview = isPreviewMode()
                 if (preview) {
                     freshPageSession()?.let { p ->
                         val pageSid = p.optString("sessionId").ifBlank { null }
@@ -90,13 +89,11 @@ class FloatWindowService : Service() {
                             lastSessionId = pageSid
                             title = p.optString("title").ifBlank { title }
                             busy = p.optBoolean("running", busy)
-                            val pp = p.optString("phase").ifBlank { "" }
-                            val pd = p.optString("detail").ifBlank { "" }
-                            if (pp.isNotBlank()) phase = pp
-                            if (pd.isNotBlank()) detail = pd
                         }
                     }
                 }
+                val phase = value.optString("phase")
+                val detail = value.optString("detail")
                 lastProgress = buildString {
                     append(if (busy) "● 繁忙" else "○ 空闲")
                     append(" · ").append(title)
@@ -110,19 +107,48 @@ class FloatWindowService : Service() {
             } else {
                 val message = value.optString("error", "未知错误")
                 title = ""
-                phase = "error"
-                detail = message
+                busy = false
                 lastProgress = "进度读取失败：$message"
                 lastStatus = "连接宿主失败：$message"
             }
+
+            // 对话数据：preview 走页面 Worker 推送；classic 走本机 RPC。
+            var messages: JSONArray = JSONArray()
+            if (isPreviewMode()) {
+                freshPageMessages()?.let { messages = it }
+            } else if (System.currentTimeMillis() - lastHistoryFetchMs >= HISTORY_FETCH_MS) {
+                lastHistoryFetchMs = System.currentTimeMillis()
+                val sid = lastSessionId ?: value.optString("sessionId").ifBlank { null }
+                if (!sid.isNullOrBlank()) {
+                    val (hOk, hValue) = rpc(this@FloatWindowService, "session.history",
+                        JSONObject().put("sessionId", sid))
+                    if (hOk) {
+                        classicMessages = parseHistory(hValue)
+                        messages = classicMessages
+                    }
+                }
+            } else {
+                messages = classicMessages
+            }
+            val optimistic = if (isPreviewMode()) pendingPromptText() else null
+
+            // 后台 WebView 的 setInterval 会被节流；展开面板时由原生主动唤醒页面脚本，
+            // 让历史与排队消息仍在秒级更新（只触发已有 pulse，不新建会话）。
+            if (!collapsed && isPreviewMode() && System.currentTimeMillis() - lastWakeMs >= 3_000L) {
+                lastWakeMs = System.currentTimeMillis()
+                wakePage()
+            }
+
             windowView?.post {
                 val view = windowView ?: return@post
-                view.findViewById<TextView>(R.id.floatSessionTitle).text = title.ifBlank { "新会话" }
-                view.findViewById<TextView>(R.id.floatState).text =
-                    if (value.optBoolean("busy")) "繁忙" else "空闲"
-                view.findViewById<TextView>(R.id.floatProgress).text = phaseLabel(phase)
-                view.findViewById<TextView>(R.id.floatDetail).text = detail
+                view.findViewById<TextView>(R.id.floatSessionTitle).text = title.ifBlank { "当前会话" }
+                view.findViewById<TextView>(R.id.floatState).text = if (busy) "繁忙" else "空闲"
                 view.findViewById<TextView>(R.id.floatStatus).text = lastStatus
+                view.findViewById<View>(R.id.floatOpenApp).visibility =
+                    if (messages.length() == 0 && optimistic.isNullOrBlank()) View.VISIBLE else View.GONE
+                chatAdapter?.setStyle(currentPageStyle())
+                applyPageStyle(view)
+                chatAdapter?.render(messages, optimistic)
             }
             val now = System.currentTimeMillis()
             if (now - lastThemeCheckMs >= THEME_REFRESH_MS) {
@@ -308,6 +334,11 @@ class FloatWindowService : Service() {
             windowView = view
             layoutParams = params
             windowAttached = true
+            chatAdapter = FloatChatAdapter(
+                this,
+                view.findViewById<LinearLayout>(R.id.floatChatContainer),
+                view.findViewById<ScrollView>(R.id.floatChatScroll),
+            )
             val localTheme = FloatThemeResolver.local(this)
             applyTheme(view, localTheme)
             refreshThemeAsync(view)
@@ -406,15 +437,17 @@ class FloatWindowService : Service() {
         panel.elevation = theme.elevationDp * density
 
         view.findViewById<TextView>(R.id.floatDragHandle).setTextColor(theme.primary)
-        view.findViewById<TextView>(R.id.floatSessionLabel).setTextColor(theme.tertiary)
         view.findViewById<TextView>(R.id.floatSessionTitle).setTextColor(theme.primary)
         val state = view.findViewById<TextView>(R.id.floatState)
         state.setTextColor(theme.secondary)
         state.background = round(theme.pillFill, 11f * density, theme.border, density)
-        view.findViewById<TextView>(R.id.floatProgress).setTextColor(theme.primary)
-        view.findViewById<TextView>(R.id.floatDetail).setTextColor(theme.secondary)
         view.findViewById<TextView>(R.id.floatStatus).setTextColor(theme.tertiary)
         view.findViewById<View>(R.id.floatDivider).setBackgroundColor(theme.inputBorder)
+        view.findViewById<TextView>(R.id.floatOpenApp).apply {
+            setTextColor(theme.primary)
+            background = pressablePill(theme, density)
+        }
+        chatAdapter?.applyTheme(theme)
 
         val input = view.findViewById<EditText>(R.id.floatInput)
         input.background = round(theme.inputBg, theme.inputRadiusDp * density, theme.inputBorder, density)
@@ -427,6 +460,19 @@ class FloatWindowService : Service() {
             button.background = pressablePill(theme, density)
             if (button is android.widget.Button) button.isAllCaps = false
         }
+    }
+
+    /** 把页面主对话的 DSH token 盖到输入框/按钮上，避免 Material 系统控件观感。 */
+    private fun applyPageStyle(view: View) {
+        val style = currentPageStyle() ?: return
+        val density = resources.displayMetrics.density
+        val radius = (currentTheme?.pillRadiusDp ?: 15f) * density
+        parseColor(style.optString("sendBg"))?.let { fill ->
+            val send = view.findViewById<TextView>(R.id.floatSend)
+            send.background = round(fill, radius, currentTheme?.border ?: Color.LTGRAY, density)
+            parseColor(style.optString("sendText"))?.let { send.setTextColor(it) }
+        }
+        parseColor(style.optString("primary"))?.let { view.findViewById<EditText>(R.id.floatInput).setTextColor(it) }
     }
 
     /** 异步读取页面真实主题偏好；首帧用本地解析值，避免主线程网络等待与闪烁。 */
@@ -475,6 +521,7 @@ class FloatWindowService : Service() {
 
         // 删除了「−」按钮：点 × 缩回 Logo（不关闭服务），拖动手柄也可收起。
         view.findViewById<View>(R.id.floatClose).setOnClickListener { setExpanded(false) }
+        view.findViewById<View>(R.id.floatOpenApp).setOnClickListener { bringAppToFront() }
 
         view.findViewById<View>(R.id.floatSend).setOnClickListener {
             val text = input.text?.toString()?.trim().orEmpty()
@@ -568,6 +615,7 @@ class FloatWindowService : Service() {
         private const val ACTION_RESUME = "ai.deepseek.dsh.android.float.RESUME"
         private const val REQUEST_OPEN_APP = 2007
         private const val POLL_INTERVAL_MS = 1_000L
+        private const val HISTORY_FETCH_MS = 2_000L
         private const val THEME_REFRESH_MS = 30_000L
         private const val RPC_PORT = 3080
         private const val LOGO_SIZE_DP = 52
@@ -593,11 +641,46 @@ class FloatWindowService : Service() {
          */
         @Volatile private var pageSession: JSONObject? = null
         private const val PAGE_SESSION_TTL_MS = 3_000L
+        private const val PAGE_MESSAGES_TTL_MS = 8_000L
+        private const val PENDING_PROMPT_TTL_MS = 120_000L
 
-        /** 页面经桥推送当前会话快照；只更新 companion 状态，不碰会话引擎。 */
+        /** 页面/Worker 会话的历史消息（{role,text} 数组），由注入脚本从 session.history 折叠。 */
+        @Volatile private var pageMessages: JSONArray = JSONArray()
+        @Volatile private var classicMessages: JSONArray = JSONArray()
+        /** 页面主对话的真实 DSH 设计 token（computed style），用于悬浮窗统一风格。 */
+        @Volatile private var pageStyle: JSONObject? = null
+
+        /** 悬浮窗输入框排队的消息；由页面脚本经 floatwindow.pendingPrompt RPC 取走。 */
+        private val pendingLock = Any()
+        @Volatile private var pendingPrompt: JSONObject? = null
+
+        /** preview 模式：Worker 持有真实会话，Kotlin 引擎看不到。 */
+        private fun isPreviewMode(): Boolean = try {
+            val ctx = appContext ?: return true
+            ctx.getSharedPreferences("dsh_android", Context.MODE_PRIVATE)
+                .getBoolean("use_preview_host", true)
+        } catch (_: Exception) { true }
+
+        /**
+         * 页面经桥推送当前会话快照（含聊天消息）；只更新 companion 状态，不碰会话引擎。
+         */
         fun onPageSession(p: JSONObject) {
-            pageSession = JSONObject(p.toString()).put("ts", System.currentTimeMillis())
+            val ts = System.currentTimeMillis()
+            pageSession = JSONObject(p.toString()).put("ts", ts)
+            if (p.has("messages")) {
+                pageMessages = p.optJSONArray("messages") ?: JSONArray()
+                pageMessagesTs = ts
+            }
+            if (p.has("style")) pageStyle = p.optJSONObject("style")
         }
+
+        fun currentPageStyle(): JSONObject? = pageStyle
+
+        private fun parseColor(value: String?): Int? = try {
+            if (value.isNullOrBlank()) null else Color.parseColor(value)
+        } catch (_: Exception) { null }
+
+        @Volatile private var pageMessagesTs = 0L
 
         /** 当前快照是否新鲜（preview 且 3 秒内有页面推送）。 */
         private fun freshPageSession(): JSONObject? {
@@ -607,9 +690,91 @@ class FloatWindowService : Service() {
             return p
         }
 
+        private fun freshPageMessages(): JSONArray? {
+            if (System.currentTimeMillis() - pageMessagesTs >= PAGE_MESSAGES_TTL_MS) return null
+            return pageMessages
+        }
+
+        /** 页面脚本轮询取走待发送消息；过期条目直接丢弃，不伪装成已发送。 */
+        fun takePendingPrompt(): JSONObject? = synchronized(pendingLock) {
+            val p = pendingPrompt ?: return@synchronized null
+            if (System.currentTimeMillis() - p.optLong("ts", 0L) >= PENDING_PROMPT_TTL_MS) {
+                pendingPrompt = null
+                null
+            } else {
+                p
+            }
+        }
+
+        fun ackPendingPrompt(id: String): Boolean = synchronized(pendingLock) {
+            val p = pendingPrompt ?: return@synchronized false
+            if (p.optString("id") != id) return@synchronized false
+            pendingPrompt = null
+            true
+        }
+
+        fun pendingPromptText(): String? = takePendingPrompt()?.optString("text")?.ifBlank { null }
+
+        /**
+         * 把 session.history 的 events 折叠成 {role,text} 数组。
+         * wire：`{events:[{event:{type,seq,data}}]}`；user/message 的文本在
+         * data.content，assistant/message 的文本在 data.message.content。
+         */
+        private fun parseHistory(value: JSONObject): JSONArray {
+            val out = JSONArray()
+            val events = value.optJSONArray("events") ?: value.optJSONObject("value")?.optJSONArray("events") ?: return out
+            for (i in 0 until events.length()) {
+                val wrapper = events.optJSONObject(i) ?: continue
+                val event = wrapper.optJSONObject("event") ?: wrapper
+                val data = event.optJSONObject("data") ?: continue
+                val role = when (event.optString("type")) {
+                    "user/message" -> "user"
+                    "assistant/message" -> "assistant"
+                    else -> continue
+                }
+                val content = if (role == "user") data.optJSONArray("content")
+                else data.optJSONObject("message")?.optJSONArray("content") ?: continue
+                val text = StringBuilder()
+                if (content != null) {
+                    for (j in 0 until content.length()) {
+                        val part = content.optJSONObject(j) ?: continue
+                        if (part.optString("type") == "text") text.append(part.optString("text"))
+                    }
+                }
+                val trimmed = text.toString().trim()
+                if (trimmed.isNotBlank() && trimmed != "null") {
+                    out.put(JSONObject().put("role", role).put("text", trimmed.take(1_200)))
+                }
+                if (out.length() > 60) out.remove(0)
+            }
+            return out
+        }
+
         /** 展开/恢复时立即请求一次轮询刷新，避免首帧闪旧标题。 */
         fun refreshNow() {
             instance?.pollHandler?.post(instance?.pollRunnable ?: return)
+        }
+
+        /**
+         * 由 MainActivity 注入 WebView 执行器：后台时主动唤醒页面里的悬浮窗 pulse，
+         * 避免 WebView 定时器被节流导致排队消息无人取走。
+         */
+        @Volatile private var pageWaker: ((String) -> Unit)? = null
+        fun setPageWaker(waker: (String) -> Unit) { pageWaker = waker }
+
+        private fun wakePage() {
+            pageWaker?.invoke(
+                "if(window.__DSH_FLOAT_PULSE__){try{window.__DSH_FLOAT_PULSE__()}catch(e){}}",
+            )
+        }
+
+        /** 空态时把 DSHA 切回前台；只复用已有 open-app 入口，绝不新建会话。 */
+        fun bringAppToFront() {
+            val ctx = appContext ?: return
+            val intent = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)
+                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                ?: return
+            runCatching { ctx.startActivity(intent) }
         }
 
         /** 桥/RPC 统一入口。所有失败返回 ok:false，不把"已请求"说成"已生效"。 */
@@ -621,9 +786,17 @@ class FloatWindowService : Service() {
                 "progress" -> progress(context)
                 "send", "prompt" -> send(context, args)
                 "permission" -> permission(context, args)
+                // 页面脚本轮询取走悬浮窗输入框的消息（preview 模式必须走 Worker 会话）。
+                "pendingprompt" -> {
+                    val p = takePendingPrompt()
+                    if (p == null) ok("pending" to false)
+                    else ok("pending" to true, "id" to p.optString("id"),
+                        "text" to p.optString("text"), "sessionId" to (p.optString("sessionId").ifBlank { null } ?: JSONObject.NULL))
+                }
+                "promptack" -> ok("acked" to ackPendingPrompt(args.optString("id")))
                 else -> fail(
                     "UNSUPPORTED_OPERATION",
-                    "不支持的悬浮窗操作：$op（支持 show/hide/status/progress/send/permission）",
+                    "不支持的悬浮窗操作：$op（支持 show/hide/status/progress/send/permission/pendingprompt/promptack）",
                 )
             }
         } catch (e: Exception) {
@@ -762,6 +935,22 @@ class FloatWindowService : Service() {
             if (sid.isNullOrBlank()) {
                 val (okValue, value) = rpc(context, "ui.progress.get", JSONObject())
                 if (okValue) sid = value.optString("sessionId").ifBlank { null }
+            }
+            if (isPreviewMode()) {
+                // preview：Worker 会话与 Kotlin 引擎是两份存储，直接调用 session.prompt
+                // 会写进错误会话。把消息排队，由页面脚本从 Worker 通道取走并提交。
+                val id = UUID.randomUUID().toString()
+                synchronized(pendingLock) {
+                    pendingPrompt = JSONObject()
+                        .put("id", id)
+                        .put("text", text)
+                        .put("sessionId", sid.orEmpty())
+                        .put("ts", System.currentTimeMillis())
+                }
+                refreshNow()
+                wakePage()
+                return ok("sent" to true, "queued" to true,
+                    "sessionId" to (sid ?: JSONObject.NULL), "text" to text)
             }
             if (sid.isNullOrBlank()) {
                 return fail("NO_SESSION", "没有可用会话；请先在 DSH 页面新建会话后再发送")

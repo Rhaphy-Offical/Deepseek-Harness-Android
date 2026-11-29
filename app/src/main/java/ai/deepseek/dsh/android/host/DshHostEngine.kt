@@ -270,6 +270,22 @@ internal class DshHostEngine(private val context: Context) {
         .put("model", llmConfig().model)
         .put("hasApiKey", llmConfig().apiKey.isNotBlank())
 
+    /**
+     * 把 latest_reminder 开关同步进 DSH 的 llm-deepseek settings 命名空间。
+     * 预览 Worker 通过该命名空间下的易变配置字段读取同一开关；经典宿主直接读 SharedPreferences。
+     */
+    fun syncLatestReminderSetting(enabled: Boolean) {
+        val ns = LlmProviderRegistry.NS_DEEPSEEK
+        val gold = goldenNamespace(ns)
+        val current = settingsValues.getOrPut(ns) {
+            val value = gold?.optJSONObject("value")
+            if (value != null) JSONObject(value.toString()) else JSONObject()
+        }
+        current.put(LatestReminderPrefs.SETTINGS_KEY, enabled)
+        settingRevisions[ns] = (settingRevisions[ns] ?: gold?.optInt("revision", 0) ?: 0) + 1
+        llmRegistry.configureProvider(ns, current)
+    }
+
     /** 内部兼容写入：等价于对 llm-deepseek 命名空间做 settings.update。 */
     fun setLlmConfig(baseURL: String?, apiKey: String?, model: String?) {
         migrateLegacyLlmFile()
@@ -754,6 +770,7 @@ internal class DshHostEngine(private val context: Context) {
                 .put("role", "user")
                 .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", prompt)))
                 .put("source", JSONObject().put("kind", "user"))
+            attachLatestReminder(msg)
             val ev = event("user/message", msg, s.seq, "append")
             s.events.add(ev)
             s.blank = false
@@ -1367,6 +1384,7 @@ internal class DshHostEngine(private val context: Context) {
         s: Session, type: String, data: JSONObject,
         surfaceOp: String? = null, sourceSeqs: JSONArray? = null, view: JSONObject? = null,
     ): JSONObject {
+        if (type == "user/message") attachLatestReminder(data)
         val ev: JSONObject
         synchronized(sessions) {
             s.seq++
@@ -2567,6 +2585,16 @@ internal class DshHostEngine(private val context: Context) {
         return sb.toString()
     }
 
+    /**
+     * 在新建的 user 事件上持久化本轮的 latest_reminder 内容。
+     * 只在开关开启时写入；已落盘的历史值不再改写，回传时保持原样。
+     */
+    private fun attachLatestReminder(data: JSONObject) {
+        if (LatestReminderPrefs.isEnabled(context)) {
+            data.put("latestReminder", LatestReminderPrefs.content(context))
+        }
+    }
+
     /** 从会话日志重建模型消息；模型可见内容始终来自已持久化的事件。 */
     private fun buildMessages(s: Session): JSONArray {
         val messages = JSONArray()
@@ -2584,8 +2612,15 @@ internal class DshHostEngine(private val context: Context) {
             s.events.forEach { e ->
                 val data = e.optJSONObject("data") ?: return@forEach
                 when (e.optString("type")) {
-                    "user/message" -> messages.put(JSONObject()
-                        .put("role", "user").put("content", blockText(data.optJSONArray("content"))))
+                    "user/message" -> {
+                        // 历史轮次的元信息取自事件本身，保持逐字不变；只在 user 消息前插入，
+                        // 绝不插到 assistant(tool_calls) 与 tool(结果) 之间。
+                        val reminder = data.optString("latestReminder")
+                        if (reminder.isNotBlank()) messages.put(JSONObject()
+                            .put("role", "latest_reminder").put("content", reminder))
+                        messages.put(JSONObject()
+                            .put("role", "user").put("content", blockText(data.optJSONArray("content"))))
+                    }
                     "assistant/message" -> {
                         val msg = data.optJSONObject("message") ?: return@forEach
                         val m = JSONObject().put("role", "assistant")

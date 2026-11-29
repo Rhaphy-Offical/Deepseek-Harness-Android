@@ -30,6 +30,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import ai.deepseek.dsh.android.bridge.DesktopBridge
+import ai.deepseek.dsh.android.bridge.FloatWindowService
 import ai.deepseek.dsh.android.bridge.KeepAliveService
 import ai.deepseek.dsh.android.databinding.ActivityMainBinding
 import ai.deepseek.dsh.android.host.PreviewBootstrapScript
@@ -190,6 +191,10 @@ class MainActivity : AppCompatActivity() {
         // OAuth 浏览器跳转需要真实的 Activity context 才能在主线程外可靠启动 Intent。
         ai.deepseek.dsh.android.bridge.CapabilityManager.bindActivity(this)
         bridge = DesktopBridge(this, binding.webView, host = dshApp.localHost)
+        // 悬浮窗在后台发消息时主动唤醒页面 tracker（WebView 定时器会被系统节流）。
+        FloatWindowService.setPageWaker { expression ->
+            runOnUiThread { binding.webView.evaluateJavascript(expression, null) }
+        }
         // ActivityResultLauncher / 权限请求只能在主线程启动；宿主可能从后台线程回调。
         bridge.runtimePermissionRequester = { perms -> runOnUiThread { runtimePermissions.launch(perms) } }
         dshApp.localHost.permissionRequester = { perms -> runOnUiThread { runtimePermissions.launch(perms) } }
@@ -511,12 +516,17 @@ class MainActivity : AppCompatActivity() {
               };
               // 供 run_code 注入的 __dsh 桥使用（网络/子进程/文件/图片/文档/npm）。
               window.__DSH_POST__ = post;
-              // 悬浮窗会话跟踪：preview 模式下页面会话在 Worker VFS 里，Kotlin 引擎看不到。
-              // 这里把 UI 语义上的"当前会话"快照推给原生悬浮窗，避免悬浮窗显示另一份陈旧会话。
+              // 悬浮窗会话/对话通道：preview 模式下页面会话在 Worker VFS 里，Kotlin 引擎看不到。
+              // 这里把 UI 语义上的"当前会话"与历史消息推给原生悬浮窗，并取走悬浮窗输入，
+              // 经同一条 Worker 通道调用 session.prompt，保证两端看到同一份会话。
               (function () {
                 var activeSid = null;
                 var lastTitle = '';
-                var lastRunning = false;
+                var lastSignature = '';
+                var lastPushAt = 0;
+                var inFlight = false;
+                var MAX_MESSAGES = 40;
+                var MAX_CHARS = 1200;
                 function rpc(method, payload) {
                   var t = window.__DSH_TRANSPORT__;
                   if (!t || typeof t.fetch !== 'function') return Promise.resolve(null);
@@ -533,7 +543,6 @@ class MainActivity : AppCompatActivity() {
                   t.fetch = function (input, init) {
                     try {
                       var u = typeof input === 'string' ? input : (input && input.url) || '';
-                      var m = (init && init.method) || 'GET';
                       var body = init && init.body;
                       if (/\/api\/(session\.create|session\.history|session\.prompt)/.test(u) && typeof body === 'string') {
                         var p = JSON.parse(body);
@@ -551,22 +560,171 @@ class MainActivity : AppCompatActivity() {
                     return orig.apply(this, arguments);
                   };
                 }
+                // 读取页面真实 DSH 设计 token（不是系统色）：直接取主对话气泡/按钮的
+                // computed style，悬浮窗与 App 主界面保持同一套颜色与圆角。
+                function hexColor(v) {
+                  var m = String(v || '').match(/rgba?\(([^)]+)\)/);
+                  if (!m) return null;
+                  var p = m[1].split(/[,\s\/]+/).filter(function (x) { return x !== ''; }).map(Number);
+                  if (p.length < 3) return null;
+                  function h(x) { return ('0' + Math.max(0, Math.min(255, Math.round(x))).toString(16)).slice(-2); }
+                  var a = p.length > 3 ? Math.round(p[3] * 255) : 255;
+                  return a === 255 ? '#' + h(p[0]) + h(p[1]) + h(p[2])
+                    : '#' + h(a) + h(p[0]) + h(p[1]) + h(p[2]);
+                }
+                function readStyleTokens() {
+                  var body = getComputedStyle(document.body);
+                  var u = document.querySelector('[data-chat-flow-kind="user"] div[class*="bubble"]');
+                  var uc = u ? getComputedStyle(u) : null;
+                  var send = Array.from(document.querySelectorAll('button'))
+                    .find(function (x) { return (x.getAttribute('aria-label') || '').includes('发送消息'); });
+                  var sc = send ? getComputedStyle(send) : null;
+                  return {
+                    primary: hexColor(body.color) || '#0F1115',
+                    panel: hexColor(body.backgroundColor) || '#FFFFFF',
+                    userBubble: hexColor(uc && uc.backgroundColor) || '#EDF3FE',
+                    userText: hexColor(uc && uc.color) || '#0F1115',
+                    sendBg: hexColor(sc && sc.backgroundColor) || '#4176E6',
+                    sendText: hexColor(sc && sc.color) || '#FFFFFF',
+                    radius: parseInt((uc && uc.borderRadius) || '20', 10) || 20,
+                  };
+                }
+                function contentText(content) {
+                  if (!Array.isArray(content)) return '';
+                  var out = [];
+                  for (var i = 0; i < content.length; i++) {
+                    var c = content[i];
+                    if (c && (c.type === 'text' || !c.type) && typeof c.text === 'string') out.push(c.text);
+                  }
+                  return out.join('\n').trim();
+                }
+                function foldMessages(events) {
+                  var out = [];
+                  for (var i = 0; i < events.length; i++) {
+                    var wrapper = events[i] || {};
+                    var ev = wrapper.event || wrapper;
+                    var data = ev.data || {};
+                    if (ev.type === 'user/message') {
+                      var ut = contentText(data.content);
+                      if (ut && ut !== 'null') out.push({ role: 'user', text: ut.slice(0, MAX_CHARS) });
+                    } else if (ev.type === 'assistant/message') {
+                      var m = data.message || {};
+                      var at = contentText(m.content);
+                      if (at && at !== 'null') out.push({ role: 'assistant', text: at.slice(0, MAX_CHARS) });
+                    }
+                  }
+                  return out.slice(-MAX_MESSAGES);
+                }
+                function currentUiSessionId() {
+                  try {
+                    return JSON.parse(localStorage.getItem('dsh.sessions.current') || '{}').sessionId || null;
+                  } catch (e) { return null; }
+                }
+                // UI 会话在前端以 session-<uuid> 标识，Worker 的 session.history 只认自己的
+                // uuid；页面 DOM 是实时会话的权威视图，作为 RPC 不可用时的可靠回退。
+                function readDomMessages() {
+                  var out = [];
+                  var nodes = document.querySelectorAll('[data-chat-flow-kind]');
+                  for (var i = 0; i < nodes.length; i++) {
+                    var n = nodes[i];
+                    var kind = n.getAttribute('data-chat-flow-kind');
+                    var role = null;
+                    var text = '';
+                    if (kind === 'user') {
+                      role = 'user';
+                      var u = n.querySelector('[data-slot="conversation.user.text.node"]');
+                      text = u ? (u.textContent || '').trim() : (n.textContent || '').replace(/\d{1,2}月\d{1,2}日.*$/, '').trim();
+                    } else if (kind === 'assistant-step' && n.getAttribute('data-chat-group-part') === 'response') {
+                      role = 'assistant';
+                      text = (n.textContent || '').trim();
+                    } else if (kind === 'turn-error') {
+                      role = 'assistant';
+                      text = (n.textContent || '').trim().slice(0, 300);
+                    }
+                    if (role && text) out.push({ role: role, text: text.slice(0, MAX_CHARS) });
+                  }
+                  return out.slice(-MAX_MESSAGES);
+                }
+                // 必须投递到 DSHA 前台当前会话：直接用页面自己的输入框与发送按钮，
+                // 不调用 session.create / session.prompt（后者会写进另一个会话）。
+                function domSend(text) {
+                  try {
+                    var ed = document.querySelector('[role="textbox"]') || document.querySelector('[contenteditable="true"]');
+                    if (!ed) return false;
+                    ed.focus();
+                    ed.textContent = text;
+                    ed.dispatchEvent(new InputEvent('input', {
+                      bubbles: true, inputType: 'insertText', data: text,
+                    }));
+                    // React 受控输入框需要一帧才更新 state；过早点击会仍用旧草稿。
+                    setTimeout(function () {
+                      var b = Array.from(document.querySelectorAll('button'))
+                        .find(function (x) { return (x.getAttribute('aria-label') || '').includes('发送消息'); });
+                      if (b && !b.disabled) b.click();
+                    }, 400);
+                    return true;
+                  } catch (e) { return false; }
+                }
+                function submitPending(pending) {
+                  var sent = domSend(pending.text);
+                  rpc('floatwindow.promptAck', { id: pending.id, sent: sent });
+                }
                 function pushSnapshot() {
-                  if (!activeSid) return;
-                  rpc('session.list', {}).then(function (j) {
-                    var v = j && j.result && j.result.value;
-                    var list = (v && (v.sessions || v.entries)) || [];
+                  // 会话归属以 DSHA 页面当前会话为准，绝不自行创建会话。
+                  activeSid = currentUiSessionId() || activeSid;
+                  if (!activeSid) {
+                    // 前台空白态：明确告知原生显示空态，不创建任何会话。
+                    post('floatwindow.session', {
+                      sessionId: '', title: '', running: false, messages: [], ts: Date.now(),
+                    }).catch(function () {});
+                    return;
+                  }
+                  if (inFlight) return;
+                  inFlight = true;
+                  Promise.all([
+                    rpc('session.list', {}),
+                    rpc('session.history', { sessionId: activeSid }),
+                    rpc('floatwindow.pendingPrompt', {}),
+                  ]).then(function (results) {
+                    inFlight = false;
+                    var listValue = results[0] && results[0].result && results[0].result.value;
+                    var list = (listValue && (listValue.items || listValue.sessions || listValue.entries)) || [];
                     var s = null;
-                    for (var i = 0; i < list.length; i++) { if (list[i].sessionId === activeSid || list[i].id === activeSid) { s = list[i]; break; } }
+                    for (var i = 0; i < list.length; i++) {
+                      if (list[i].sessionId === activeSid || list[i].id === activeSid) { s = list[i]; break; }
+                    }
                     if (!s && list.length) s = list[0];
                     var title = (s && (s.title || s.name)) || lastTitle;
+                    if (!title || title === 'null') title = '会话 ' + activeSid.slice(0, 8);
+                    lastTitle = title;
                     var running = !!(s && (s.running || s.phase === 'running'));
-                    lastTitle = title; lastRunning = running;
-                    post('floatwindow.session', { sessionId: activeSid, title: title, running: running, ts: Date.now() }).catch(function () {});
-                  });
+                    var hv = results[1] && results[1].result && results[1].result.value;
+                    var events = (hv && hv.events) || [];
+                    var messages = foldMessages(events);
+                    if (!messages.length) messages = readDomMessages();
+                    var tailSeq = events.length ? (events[events.length - 1].event || {}).seq || 0 : 0;
+                    var tailText = messages.length ? messages[messages.length - 1].text.slice(0, 60) : '';
+                    var signature = activeSid + '|' + tailSeq + '|' + messages.length + '|' + tailText;
+                    var now = Date.now();
+                    if (signature !== lastSignature || now - lastPushAt > 6000) {
+                      lastSignature = signature;
+                      lastPushAt = now;
+                      post('floatwindow.session', {
+                        sessionId: activeSid, title: title, running: running,
+                        messages: messages, style: readStyleTokens(), ts: now,
+                      }).catch(function () {});
+                    }
+                    var pending = results[2] && results[2].result && results[2].result.value;
+                    if (pending && pending.pending && pending.text) submitPending(pending);
+                  }).catch(function () { inFlight = false; });
                 }
                 window.__DSH_FLOAT_SESSION_TRACKER__ = true;
-                // transport 在 boot 完成后才就绪，持续探测直到包装成功；包装后只推快照。
+                // 原生在后台主动调用此 pulse，规避 WebView 后台定时器节流。
+                window.__DSH_FLOAT_PULSE__ = function () {
+                  wrapTransport();
+                  pushSnapshot();
+                };
+                // transport 在 boot 完成后才就绪，持续探测直到包装成功；包装后推会话与消息。
                 setInterval(function () {
                   wrapTransport();
                   if (window.__DSH_TRANSPORT__ && window.__DSH_TRANSPORT__.__dshFloatWrapped) {

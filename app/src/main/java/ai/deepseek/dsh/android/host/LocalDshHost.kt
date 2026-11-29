@@ -570,6 +570,9 @@ class LocalDshHost(private val context: Context) {
     fun setLlmConfig(baseURL: String?, apiKey: String?, model: String?) =
         engine.setLlmConfig(baseURL, apiKey, model)
 
+    /** 把 latest_reminder 开关同步进 Worker 可读的 llm-deepseek settings 命名空间。 */
+    fun syncLatestReminderSetting(enabled: Boolean) = engine.syncLatestReminderSetting(enabled)
+
     /** 由 MainActivity 注入：在系统 SAF 选择器中挑选工作区文件夹。 */
     @Volatile
     var directoryPicker: (() -> Unit)? = null
