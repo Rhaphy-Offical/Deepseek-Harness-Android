@@ -28,6 +28,8 @@ package ai.deepseek.dsh.android.host
  * - TouchFeelScript.SCRIPT：仅 coarse-pointer 下的通用按下反馈、命中区扩框、内层滚动链
  *   收敛与小字下限；不改通用弹层选择器，不改模型菜单定位。侧栏动画优化以独立
  *   style 节点注入，可用 window.__DSH_DISABLE_TOUCH_ANIM_OPT__ 关闭。
+ * - DeviceTerminalScript.SCRIPT：Android 上接管右侧栏「新建终端」按钮，打开基于开源
+ *   xterm.js + device.shell.exec 的 device-backed 终端浮层（非真 PTY：无 stdin/信号/交互程序）。
  *
  * LoadingUiScript.SCRIPT 不在这里拼接：它必须在 document-start 注入才能覆盖启动黑屏，
  * 由 MainActivity 单独通过 addDocumentStartJavaScript 注册（与设置页无关）。
@@ -58,6 +60,7 @@ object InjectedScripts {
             SwipeSidebarScript.SCRIPT + "\n" +
             TouchContextMenuScript.SCRIPT + "\n" +
             TouchFeelScript.SCRIPT + "\n" +
+            DeviceTerminalScript.SCRIPT + "\n" +
             SettingsScrollFix.SCRIPT + "\n" +
             LatestReminderUiScript.SCRIPT + "\n" +
             PythonRuntimeScript.SCRIPT + "\n" +

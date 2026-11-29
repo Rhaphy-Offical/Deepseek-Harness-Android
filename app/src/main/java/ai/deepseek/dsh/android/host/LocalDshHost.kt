@@ -89,6 +89,8 @@ class LocalDshHost(private val context: Context) {
     """.trimIndent()
 
     private val exportRoutes = ExportRoutes(context)
+    /** DeepSeek 官方远程 ASR：Worker 语音插件通过同源 RPC 调用，凭据留在宿主。 */
+    private val asr by lazy { DeepSeekAsr(context) }
     private val pluginOverlays = PluginOverlayStore(context)
     /** 防止 profile patch 与 overlay 重复挂载同一个插件（重复挂载会让 boot fail-fast）。 */
     private val pluginPatchGuard by lazy { PluginPatchGuard(context) }
@@ -1701,6 +1703,18 @@ class LocalDshHost(private val context: Context) {
             }
             if (rpcMethod.startsWith("media.")) {
                 return respondOk(socket, rpcId, MediaCapture.call(rpcMethod.removePrefix("media."), capabilityArgs), keepAlive)
+            }
+            // 语音识别的远程降级：不是本地 SenseVoice，而是宿主代发 DeepSeek 官方 ASR。
+            // 结果自带 ok/error；错误提升为 RPC 级失败信封，与 device.* 通道一致。
+            if (rpcMethod == DeepSeekAsr.METHOD) {
+                val value = asr.handle(rpcMethod, capabilityArgs)
+                if (value.optBoolean("ok") == false && value.has("error")) {
+                    val resp = JSONObject().put("type", "server-response").put("rpcId", rpcId)
+                        .put("result", JSONObject().put("ok", false).put("error", value.getJSONObject("error")))
+                    send(socket, 200, "application/json", resp.toString().toByteArray())
+                    return false
+                }
+                return respondOk(socket, rpcId, value, keepAlive)
             }
             // 悬浮窗开关/发送：与页面走同一条带本机凭证的 RPC 通道，会话写入仍由 session.prompt 完成。
             if (rpcMethod.startsWith("floatwindow.")) {

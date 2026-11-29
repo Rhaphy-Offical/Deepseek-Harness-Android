@@ -1100,6 +1100,30 @@ class MainActivity : AppCompatActivity() {
                 var style = document.createElement('style');
                 style.textContent = 'html[data-platform="android"],html[data-platform="android"] body{background:var(--dsw-alias-bg-base,#fff)!important;overscroll-behavior:none;} html[data-platform="android"] *{-webkit-tap-highlight-color:transparent;}';
                 document.head && document.head.appendChild(style);
+                // 插件面板「停用/启用」-> 开关。仅作用于 Android 主世界的注入面板，
+                // 颜色/圆角/边框全部复用 DSH 设置页 token，不走 Material 原生外观。
+                var swStyle = document.createElement('style');
+                swStyle.setAttribute('data-dsh-plugin-switch-style', '1');
+                swStyle.textContent =
+                  'html[data-platform="android"] [data-dsh-plugin-switch]{' +
+                    '-webkit-appearance:none;appearance:none;box-sizing:border-box;position:relative;' +
+                    'display:inline-block;flex:0 0 auto;width:34px;height:20px;padding:0;margin:0;' +
+                    'border:1px solid var(--dsw-alias-border-l3,rgba(128,128,128,.35));' +
+                    'border-radius:10px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.28));' +
+                    'cursor:pointer;transition:background-color .16s ease,border-color .16s ease;}' +
+                  'html[data-platform="android"] [data-dsh-plugin-switch]::after{' +
+                    'content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;' +
+                    'border-radius:50%;background:var(--dsw-alias-bg-base,#fff);' +
+                    'box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .16s ease;}' +
+                  'html[data-platform="android"] [data-dsh-plugin-switch][aria-checked="true"]{' +
+                    'background:var(--dsw-alias-state-brand-primary,#8aa0ff);' +
+                    'border-color:var(--dsw-alias-state-brand-primary,#8aa0ff);}' +
+                  'html[data-platform="android"] [data-dsh-plugin-switch][aria-checked="true"]::after{' +
+                    'transform:translateX(14px);}' +
+                  'html[data-platform="android"] [data-dsh-plugin-switch]:disabled{opacity:.55;cursor:default;}' +
+                  'html[data-platform="android"] [data-dsh-plugin-switch]:focus-visible{' +
+                    'outline:2px solid var(--dsw-alias-state-brand-primary,#8aa0ff);outline-offset:2px;}';
+                document.head && document.head.appendChild(swStyle);
                 return true;
               }
               if (!installAndroidChrome()) document.addEventListener('DOMContentLoaded', installAndroidChrome, { once: true });
@@ -1526,29 +1550,40 @@ class MainActivity : AppCompatActivity() {
                 chips.appendChild(chip);
                 var id = item[2];
                 var enabled = pluginCardEnabled(item);
-                // 快照里标「已停用」的条目默认关闭；用户点过开关后以 SharedPreferences 为准。
-                var status = document.createElement('span');
-                status.textContent = enabled ? '' : '已停用';
-                status.setAttribute('data-dsh-plugin-chip', '1');
-                status.setAttribute('data-dsh-plugin-state-chip', '1');
-                status.style.cssText = 'padding:2px 8px;';
-                if (status.textContent) chips.appendChild(status);
+                // 状态完全由开关（aria-checked + 轨道/滑块视觉）表达，不再显示冗余的
+                // 「已停用」文字 chip；快照里标「已停用」的条目只用于设定开关初始态。
+                var status = null;
+                // 会话插件卡片与 APK 资产卡片统一改成开关形态（语义/样式与
+                // pluginPanelActionRow 的非删除分支一致），点击链路仍走 pluginToggle。
                 var toggle = document.createElement('button');
                 toggle.type = 'button';
-                toggle.textContent = enabled ? '停用' : '启用';
+                toggle.setAttribute('role', 'switch');
+                toggle.setAttribute('aria-checked', enabled ? 'true' : 'false');
+                toggle.setAttribute('aria-label', (enabled ? '停用' : '启用') + '插件：' + id);
+                toggle.setAttribute('data-dsh-plugin-switch', '1');
                 toggle.setAttribute('data-dsh-plugin-toggle', '1');
                 toggle.setAttribute('data-scope', 'ui');
                 toggle.setAttribute('data-id', id);
-                toggle.style.cssText = 'font:inherit;font-size:11px;padding:2px 8px;cursor:pointer;';
                 toggle.onclick = function () {
                   var p = card.closest ? card.closest('[data-dsh-plugin-panel]') : null;
-                  pluginToggle(p, 'ui', id, !enabled, toggle, status);
+                  // 从开关的实时 aria-checked 读当前状态再翻转；不能用闭包里的 enabled
+                  // （它固定在建卡时的值，多次点击会一直传同一个目标状态，状态不翻转）。
+                  var current = toggle.getAttribute('aria-checked') === 'true';
+                  if (toggle.disabled) return;
+                  pluginToggle(p, 'ui', id, !current, toggle, null);
                 };
                 chips.appendChild(toggle);
+                var toggleHint = document.createElement('span');
+                toggleHint.textContent = '仅本地状态；重载/重启生效';
+                toggleHint.setAttribute('data-dsh-plugin-card-desc', '1');
+                toggleHint.style.cssText = 'font-size:11px;opacity:.75;';
+                toggleHint.id = 'dsh-plugin-hint-ui-' + String(id).replace(/[^A-Za-z0-9_-]/g, '_');
+                toggle.setAttribute('aria-describedby', toggleHint.id);
+                chips.appendChild(toggleHint);
                 card.appendChild(chips);
                 var detail = document.createElement('div');
                 detail.setAttribute('data-dsh-plugin-detail', '1');
-                detail.textContent = '标识：' + id + (enabled ? '' : ' · 状态：已停用');
+                detail.textContent = '标识：' + id;
                 // 展开态保存在共享状态里：卡片被重绘（tab 切回 / React 重建 / 搜索过滤）
                 // 时必须恢复，否则「标识：」一闪就被新节点带回 display:none。
                 detail.style.cssText = (PLUGIN_STATE.expanded[id] ? '' : 'display:none;') + 'margin-top:6px;';
@@ -1643,7 +1678,16 @@ class MainActivity : AppCompatActivity() {
                     chip.textContent = enabled ? (scope === 'ui' ? '' : '启用中') : (scope === 'ui' ? '已停用' : '已禁用');
                     chip.style.display = chip.textContent ? '' : 'none';
                   }
-                  if (btn) btn.textContent = enabled ? '停用' : '启用';
+                  if (btn) {
+                    if (btn.hasAttribute('data-dsh-plugin-switch')) {
+                      // 开关形态：状态走 aria-checked，CSS 据此切换轨道/滑块视觉；
+                      // 不写 textContent，否则会把开关的可访问名称覆盖成「停用/启用」文字。
+                      btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
+                      btn.setAttribute('aria-label', (enabled ? '停用' : '启用') + '插件：' + id);
+                    } else {
+                      btn.textContent = enabled ? '停用' : '启用';
+                    }
+                  }
                   var what = scope === 'ui' ? '会话插件' : 'APK 内置插件';
                   pluginStatus(panel, '已' + (enabled ? '启用' : '停用') + what + '：' + id +
                     '（本地状态，重载/重启生效；APK 内置文件不可删除）');
@@ -1703,12 +1747,22 @@ class MainActivity : AppCompatActivity() {
                 actions.style.cssText = 'display:flex;gap:8px;align-items:center;margin-top:6px;';
                 var btn = document.createElement('button');
                 btn.type = 'button';
-                btn.textContent = removable ? '删除' : (enabled ? '停用' : '启用');
+                if (removable) {
+                  // 删除入口形态保持不变：用户只要求把「停用/启用」改成开关。
+                  btn.textContent = '删除';
+                  btn.style.cssText = 'font:inherit;font-size:11px;padding:2px 8px;cursor:pointer;';
+                } else {
+                  // 开关：语义用 role=switch + aria-checked，滑块由 CSS ::after 绘制，
+                  // 所以这里不能写 textContent（会盖住轨道/滑块）。
+                  btn.setAttribute('role', 'switch');
+                  btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
+                  btn.setAttribute('aria-label', (enabled ? '停用' : '启用') + '插件：' + id);
+                  btn.setAttribute('data-dsh-plugin-switch', '1');
+                }
                 btn.setAttribute('data-dsh-plugin-action', '1');
                 btn.setAttribute(removable ? 'data-dsh-plugin-remove' : 'data-dsh-plugin-toggle', '1');
                 btn.setAttribute('data-scope', scope);
                 btn.setAttribute('data-id', id);
-                btn.style.cssText = 'font:inherit;font-size:11px;padding:2px 8px;cursor:pointer;';
                 btn.onclick = function () {
                   if (removable) pluginRemove(panel, id);
                   else pluginToggle(panel, scope, id, !enabled, btn, chip);
@@ -1718,6 +1772,10 @@ class MainActivity : AppCompatActivity() {
                 hint.textContent = removable ? '删除后需重载；不可恢复' : '仅本地状态；APK 内置不可删除';
                 hint.setAttribute('data-dsh-plugin-card-desc', '1');
                 hint.style.cssText = 'font-size:11px;opacity:.75;';
+                if (!removable) {
+                  hint.id = 'dsh-plugin-hint-' + scope + '-' + String(id).replace(/[^A-Za-z0-9_-]/g, '_');
+                  btn.setAttribute('aria-describedby', hint.id);
+                }
                 actions.appendChild(hint);
                 row.appendChild(actions);
                 return row;
@@ -1890,9 +1948,15 @@ class MainActivity : AppCompatActivity() {
                 assetList.setAttribute('data-dsh-plugin-asset-list', '');
                 assets.appendChild(assetList);
                 groups.appendChild(assets);
-                // 分组 4：用户安装的 VFS overlay 插件；这里提供真正的删除入口。
+                // 分组 4（DOM 顺序；视觉顺序见 order）：用户安装的 VFS overlay 插件，
+                // 这里提供真正的删除入口。真机实测该组按 DOM 顺序排在 29 张会话卡 +
+                // 42 张 APK 卡之后（y≈8800，需滚动 ~8300px 才可见），用户因此反馈
+                // 「没有删除入口」。groups 是 flex 列容器，用 order 把它提到视觉首位；
+                // DOM 顺序保持不变，不影响按 [data-dsh-plugin-group] 取值/统计的审计
+                // 脚本与原生样式采样。
                 var installed = document.createElement('div');
                 installed.setAttribute('data-dsh-plugin-group', 'installed');
+                installed.style.order = '-1';
                 installed.appendChild(textNode('已安装的插件', 'margin-bottom:8px;', 'data-dsh-plugin-group-title'));
                 installed.appendChild(textNode('从 VFS overlay 安装；删除后需重载页面，且不可恢复。',
                   'margin-bottom:8px;', 'data-dsh-plugin-group-desc'));
