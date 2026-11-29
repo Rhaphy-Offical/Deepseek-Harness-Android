@@ -1,101 +1,101 @@
 package ai.deepseek.dsh.android.host
 
 /**
- * 给输入框右下角的模型选择触发器补一个背景胶囊。
+ * 模型选择器在 Android WebView 下的视觉与定位适配。
  *
- * DSH 上游的 `.XgL0oq_trigger` 在 Android WebView 下 computed style 为
- * background:transparent / border:none，视觉上像"少了个背景框"（左边的权限按钮
- * 也是透明，但用户只要求模型框）。这里用注入 CSS + MutationObserver 在元素出现时
- * 加一层浅色背景/圆角/内边距，与 DSH 玻璃卡片风格一致；不改上游 bundle，带标记幂等。
+ * 只做两件事：
+ * 1. 右下角触发器：白底胶囊、宽度只包住文字（去掉上游 240px 固定宽度），颜色贴主界面。
+ * 2. 弹出菜单：Android WebView 不支持 CSS anchor positioning（anchor()），上游菜单会跑飞/压扁；
+ *    用 MutationObserver 把菜单归位到 trigger 上方、宽度贴合内容，并补白底/圆角。
+ *
+ * 严格只作用于模型菜单（[class*=XgL0oq_menu]），不碰一级设置菜单的 cell 布局，
+ * 也不给非模型菜单注入任何东西（避免"智能体团队协作"菜单出现搜索框等问题）。
+ * 不接价格/标签（由插件通过 slot 提供），不改上游 bundle。
  */
 object ModelPickerStyleScript {
     val SCRIPT: String = """
 (function () {
   if (window.__DSH_MODEL_PICKER_STYLE__) return;
   window.__DSH_MODEL_PICKER_STYLE__ = true;
-  var CSS = '[class*="XgL0oq_trigger"]{' +
+
+  // 触发器：白底胶囊、贴文字、深色字。
+  var triggerCSS = '[class*="XgL0oq_trigger"]{' +
     'background:rgba(255,255,255,0.95)!important;' +
     'color:#0F1115!important;' +
     'border:1px solid rgba(0,0,0,0.06)!important;' +
     'border-radius:8px!important;' +
-    'padding:2px 8px!important;' +
-    'margin-left:6px!important;' +
+    'padding:2px 8px!important;margin-left:6px!important;' +
     'width:fit-content!important;min-width:0!important;max-width:none!important;' +
     'white-space:nowrap!important;flex:0 0 auto!important;}' +
-    '[class*="XgL0oq_root"]{width:fit-content!important;min-width:0!important;}' +
-    // 弹出的模型菜单：Android WebView 下 surface 的展开动画卡在 9px + overflow:hidden，
-    // 导致白底只有顶部一小条、内容（3 行模型）浮在框外。强制高度包住内容 + overflow 可见。
-    '[class*="XgL0oq_menu"],[class*="_59QN7a_surface"]{' +
+    '[class*="XgL0oq_root"]{width:fit-content!important;min-width:0!important;}';
+
+  // 菜单白底/圆角/可见内容；不改任何布局属性（避免误伤一级菜单 cell）。
+  var menuCSS = '[class*="XgL0oq_menu"],[class*="_59QN7a_surface"]{' +
     'background:#ffffff!important;' +
     'border:1px solid rgba(0,0,0,0.08)!important;' +
     'box-shadow:0 8px 24px rgba(0,0,0,0.12)!important;' +
-    'height:auto!important;min-height:98px!important;overflow:visible!important;}' +
-    // 菜单文字居中（heading 与每个选项）
-    // 对齐 DeepSeek App 原生模型选择器：内容占满整行、左对齐、选项整行可选。
-    '[class*="XgL0oq_menu"] [class*="XgL0oq_groups"],' +
-    '[class*="XgL0oq_menu"] [class*="_2V0CvG_group"]{' +
-    'width:100%!important;left:0!important;right:0!important;' +
-    'box-sizing:border-box!important;}' +
-    '[class*="XgL0oq_menu"] [class*="XgL0oq_option"]{' +
-    'width:100%!important;justify-content:flex-start!important;' +
-    'text-align:left!important;padding:6px 12px!important;' +
-    'min-height:38px!important;}' +
-    '[class*="XgL0oq_menu"] [class*="_2V0CvG_heading"]{' +
-    'text-align:left!important;padding:6px 12px!important;}';
+    'border-radius:12px!important;overflow:visible!important;}';
+
   try {
     var s = document.createElement('style');
     s.setAttribute('data-dsh-model-picker-style', '');
-    s.textContent = CSS;
+    s.textContent = triggerCSS + menuCSS;
     (document.head || document.documentElement).appendChild(s);
   } catch (e) {}
 
-  // Android WebView 不支持 CSS anchor positioning（anchor-name/anchor()）。
-  // DSH 用锚点定位弹出菜单，二级菜单在 WebView 里会回退到屏幕左上角（文字跑飞、
-  // 背景卡片却留在 trigger 上方）。这里用 MutationObserver 检测跑飞的菜单/内容，
-  // 手动定位到 trigger 附近，覆盖失效的锚点定位。对任意层级菜单通用。
-  function fixAnchors() {
+  function setStyle(el, prop, value) {
+    try { if (el.style.getPropertyValue(prop) !== value) el.style.setProperty(prop, value, 'important'); } catch (e) {}
+  }
+
+  // WebView 不支持 anchor()：上游菜单的 left:12px / right:anchor(right) / bottom:calc(anchor(top))
+  // 会让菜单跑飞或压成一条。把每个模型菜单归位到 trigger 上方，宽度贴合内容。
+  function fixMenus() {
     try {
       var trigger = document.querySelector('[class*="XgL0oq_trigger"]');
       if (!trigger) return;
       var tr = trigger.getBoundingClientRect();
       if (tr.width === 0) return;
-      function place(el, isCard) {
-        var r = el.getBoundingClientRect();
+
+      Array.prototype.forEach.call(document.querySelectorAll('[class*="XgL0oq_menu"],[class*="_59QN7a_surface"]'), function (menu) {
+        // 关键：上游 groups 是 position:fixed（锚点定位），会脱离卡片浮在页面别处。
+        // 改回 static 让它回到卡片内正常文档流，文字才会落在白底里。
+        Array.prototype.forEach.call(menu.querySelectorAll('[class*="XgL0oq_groups"]'), function (g) {
+          setStyle(g, 'position', 'static');
+          setStyle(g, 'left', 'auto'); setStyle(g, 'right', 'auto');
+          setStyle(g, 'top', 'auto'); setStyle(g, 'bottom', 'auto');
+          setStyle(g, 'width', '100%');
+          setStyle(g, 'height', 'auto');
+        });
+        var r = menu.getBoundingClientRect();
         if (r.width === 0) return;
-        // 每次按当前实际位置判断（幂等）：跑飞就归位；位置对了就不动。
-        // 不能用一次性标记 —— 二级菜单复用同一元素但内容/尺寸会变，需要重算。
-        // WebView 不支持 anchor()：CSS 的 right:anchor(right)/bottom:calc(anchor(top)) 失效，
-        // left:12px 硬编码把菜单拉到屏幕左边。彻底改成相对 trigger 的固定定位，
-        // 必须清掉失效的 right/bottom（否则和 left 冲突）。
-        if (isCard || Math.abs(r.x - tr.x) > 120) {
-          el.style.setProperty('position', 'fixed', 'important');
-          el.style.setProperty('right', 'auto', 'important');
-          el.style.setProperty('bottom', 'auto', 'important');
-          el.style.setProperty('left', Math.round(tr.x) + 'px', 'important');
-          el.style.setProperty('top', Math.max(8, Math.round(tr.y - r.height - (isCard ? 8 : 0))) + 'px', 'important');
-          if (isCard) {
-            // 宽度贴紧内容：fit-content 让白卡片按最长一行文字收缩，不固定 240px 留大空白。
-            el.style.setProperty('width', 'fit-content', 'important');
-            el.style.setProperty('min-width', '120px', 'important');
-            el.style.setProperty('max-width', 'calc(100vw - 24px)', 'important');
-          }
-          el.__dshAnchorFixed = true;
-        }
-      }
-      Array.prototype.forEach.call(document.querySelectorAll('[class*="XgL0oq_menu"],[class*="_59QN7a_surface"]'), function(m){ place(m, true); });
-      Array.prototype.forEach.call(document.querySelectorAll('[class*="XgL0oq_groups"]'), function(g){ place(g, false); });
-      // 二级菜单（模型列表）可能是独立 popover：找所有可见、含模型名文本、且 fixed/absolute 的容器一并归位。
-      Array.prototype.forEach.call(document.querySelectorAll('[role="listbox"],[role="menu"],[class*="popover"],[class*="dropdown"]'), function(p){
-        var txt = (p.innerText || '');
-        if (txt.indexOf('DeepSeek') >= 0 || txt.indexOf('qwen') >= 0 || txt.indexOf('模型') >= 0) place(p, true);
+        // WebView 下 fit-content 会塌陷成最小宽度、展开动画把高度卡在 9px。
+        // 用固定宽度贴合最长文字（约 144px + padding）+ 强制最小高度包住 3 行。
+        var w = 200;
+        setStyle(menu, 'width', w + 'px');
+        setStyle(menu, 'min-width', w + 'px');
+        setStyle(menu, 'max-width', 'calc(100vw - 24px)');
+        setStyle(menu, 'position', 'fixed');
+        setStyle(menu, 'right', 'auto');
+        setStyle(menu, 'bottom', 'auto');
+        setStyle(menu, 'left', Math.round(Math.max(12, Math.min(tr.right - w, innerWidth - w - 12))) + 'px');
+        setStyle(menu, 'height', 'auto');
+        setStyle(menu, 'min-height', '98px');
+        setStyle(menu, 'max-height', 'none');
+        var h = menu.getBoundingClientRect().height;
+        var top = Math.max(8, Math.round(tr.y - h - 8));
+        setStyle(menu, 'top', top + 'px');
       });
     } catch (e) {}
   }
-  try {
-    var mo = new MutationObserver(function(){ fixAnchors(); });
-    mo.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true, attributeFilter: ['style','class'] });
-    setInterval(fixAnchors, 600);
-  } catch (e) {}
+  function schedule() {
+    try {
+      var mo = new MutationObserver(fixMenus);
+      mo.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true, attributeFilter: ['style','class'] });
+      setInterval(fixMenus, 600);
+      fixMenus();
+    } catch (e) {}
+  }
+  schedule();
 })();
 """.trimIndent()
 }
