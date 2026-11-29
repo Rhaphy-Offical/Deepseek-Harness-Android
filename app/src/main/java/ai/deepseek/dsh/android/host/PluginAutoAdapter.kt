@@ -327,7 +327,29 @@ class PluginAutoAdapter(
             if (archive.isEmpty()) fail("invalid-package", "Git 归档中没有可适配的 package.json / *.js")
             log.step("解包完成：${archive.size} 个候选文件${git.directory?.let { "（子目录 $it）" } ?: ""}")
 
-            val embedded = archive["package.json"]?.let { JSONObject(String(it, Charsets.UTF_8)) }
+            // GitHub/GitLab 归档的顶层目录名随 ref 变化，stripArchiveRoot 的"单一根"判定在
+            // 归档同时含根级文件时可能不剥离，package.json 会落在 <repo>-<ref>/package.json。
+            // 也可能仓库把插件放在子目录（packages/x、plugins/x）。统一在所有路径里找最浅的
+            // package.json，并以它所在目录为根重排 archive，保证后续适配拿到正确的相对路径。
+            val pkgJsonPaths = archive.keys
+                .filter { it == "package.json" || it.endsWith("/package.json") }
+            if (pkgJsonPaths.isEmpty()) fail("invalid-package", "Git 仓库缺少 package.json，无法确定挂载包名")
+            // 多包仓库（如 MemOS 的 apps/*）里只有一个 package.json 声明 dsh.bundle 才是真正的
+            // DSH 插件；不能只按路径最浅选（那样会选中普通工具包）。优先 dsh 字段，其次最浅。
+            fun hasDsh(path: String): Boolean = try {
+                JSONObject(String(archive[path]!!, Charsets.UTF_8)).has("dsh")
+            } catch (_: Throwable) { false }
+            val manifestPath = pkgJsonPaths.filter(::hasDsh).minByOrNull { it.count { c -> c == '/' } }
+                ?: pkgJsonPaths.minByOrNull { it.count { c -> c == '/' } }
+                ?: fail("invalid-package", "Git 仓库缺少 package.json，无法确定挂载包名")
+            log.step("选用插件清单：$manifestPath${if (hasDsh(manifestPath)) "（含 dsh.bundle）" else ""}")
+            val pkgBase = if (manifestPath == "package.json") "" else manifestPath.removeSuffix("package.json")
+            val normalized = if (pkgBase.isEmpty()) archive else LinkedHashMap<String, ByteArray>().apply {
+                for ((path, bytes) in archive) {
+                    if (path.startsWith(pkgBase)) put(path.removePrefix(pkgBase), bytes)
+                }
+            }
+            val embedded = normalized["package.json"]?.let { JSONObject(String(it, Charsets.UTF_8)) }
                 ?: fail("invalid-package", "Git 仓库缺少 package.json，无法确定挂载包名")
             val name = embedded.optString("name").ifBlank { git.repo }
             if (!npmName.matches(name)) fail("invalid-spec", "Git 仓库 package.json 的包名不是合法 npm 包名：$name")
@@ -341,7 +363,7 @@ class PluginAutoAdapter(
             }
             log.step("元数据适配检查通过：原生/Electron 依赖与构建脚本已按通用规则剥离降级")
             adaptAndRegister(
-                archive, name, git.ref, git.tarball, DEFAULT_REGISTRY, embedded, plugin, warnings, log,
+                normalized, name, git.ref, git.tarball, DEFAULT_REGISTRY, embedded, plugin, warnings, log,
             )
         } catch (e: AdapterException) {
             log.step("安装失败：${e.message}")
