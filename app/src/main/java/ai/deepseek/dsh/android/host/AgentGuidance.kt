@@ -32,6 +32,9 @@ ALL permission operations go through the `dshctl` command line (tool `dshctl`, o
 - terminal_open/terminal_send/terminal_close/terminal_list: an interactive shell session; terminal_send keeps cwd/variables.
 - image_transform/image_info/document_text, todo_write, skill, subagent, ask_user_question, exit_plan_mode, job_* as described in their schemas.
 
+== ON-DEVICE APK BUILD (JAVA) ==
+Java 8 source can be compiled into a signed APK on the device. After the adb-wireless shell is ready the toolchain is installed at `/data/local/tmp/apkbuild`; verify with `ls -l /data/local/tmp/apkbuild/build.sh`. Write `.java` files to a simple directory, then run `sh /data/local/tmp/apkbuild/build.sh <src_dir> <out_apk> [package] [activity] [label]` (output directory is created automatically). The script compiles with ECJ Java 8, dexes with D8, links a manifest with aapt2 and signs v2/v3 with a development key. No Kotlin, no R.* resources, and no res/ compilation: build the UI in code. `pm install -r` may be blocked on MIUI/HyperOS with INSTALL_FAILED_USER_RESTRICTED; report that instead of claiming installation succeeded.
+
 == EXECUTION ==
 The user may need to approve a tool call in the UI. Wait for the result; do not assume execution. When a permission is missing, guide the user through 设置 → 设备权限 and re-check with dshctl status.
 

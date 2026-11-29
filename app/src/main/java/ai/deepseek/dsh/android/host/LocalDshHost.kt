@@ -265,7 +265,9 @@ class LocalDshHost(private val context: Context) {
         Thread {
             try {
                 if (ai.deepseek.dsh.android.bridge.CapabilityManager.isWirelessDebuggingEnabled(context)) {
-                    shell.enableWirelessPrivileges(15_000)
+                    if (shell.enableWirelessPrivileges(15_000)) {
+                        ApkBuildToolchain.ensureInstalled(context, shell)
+                    }
                 }
             } catch (_: Exception) {}
         }.start()
@@ -273,7 +275,13 @@ class LocalDshHost(private val context: Context) {
         Thread({
             while (!Thread.currentThread().isInterrupted) {
                 try {
-                    if (hasPrivilegedChannel()) dismissWirelessPairDialog()
+                    if (hasPrivilegedChannel()) {
+                        dismissWirelessPairDialog()
+                        // 提权通道也可能由用户稍后开启；此时补装 APK 编译工具链。
+                        if (!ApkBuildToolchain.isInstalled()) {
+                            ApkBuildToolchain.ensureInstalled(context, shell)
+                        }
+                    }
                     Thread.sleep(3_000)
                 } catch (_: InterruptedException) {
                     break

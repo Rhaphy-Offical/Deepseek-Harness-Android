@@ -100,9 +100,9 @@ Output: `android/app/build/outputs/apk/debug/app-debug.apk`.
 
 ## On-device APK compilation
 
-DSHA can **compile and install APKs on the device itself** — no PC, no remote builder. The AI can write Java sources into the workspace and build a runnable APK using a bundled on-device toolchain (aapt2 from Termux plus ECJ/D8/apksigner, ~33 MB), exposed through the `dev.*` / codegen tools. This makes DSHA a self-contained mobile development environment, not just a DSH runtime. See `docs/APK_BUILD_TOOLCHAIN.md`.
+DSHA can **compile APKs on the device itself** — no PC, no remote builder. The AI writes Java sources into the workspace and builds a signed, runnable APK with the on-device toolchain (aapt2 from Termux plus ECJ/D8/apksigner, ~33 MB), invoked through the `bash` tool as `sh /data/local/tmp/apkbuild/build.sh <src_dir> <out.apk> <package> <activity> [label]` (deployed on demand from the app's base.apk via the privileged shell channel). This makes DSHA a self-contained mobile development environment, not just a DSH runtime. Installing the APK is a separate step; on MIUI/HyperOS `pm install` may require on-device user confirmation. Java 8 only (no Kotlin, no `R.*` resources). See `docs/APK_BUILD_TOOLCHAIN.md` and `docs/APK_BUILD_WIRING.md`.
 
-中文：DSHA 可**在设备本机编译并安装 APK**——无需 PC 或远程构建机。AI 能把 Java 源码写进工作区，用内置工具链（Termux aapt2 + ECJ/D8/apksigner，约 33MB）编译出可运行 APK。这让 DSHA 成为一个自包含的移动开发环境，而不只是 DSH 运行时。详见 `docs/APK_BUILD_TOOLCHAIN.md`。
+中文：DSHA 可**在设备本机编译 APK**——无需 PC 或远程构建机。AI 把 Java 源码写进工作区，通过 `bash` 工具执行 `sh /data/local/tmp/apkbuild/build.sh <源码目录> <输出.apk> <包名> <Activity> [标签]` 编译出已签名的可运行 APK（工具链由 App 经提权 shell 通道按需从 base.apk 解压部署）。这让 DSHA 成为自包含的移动开发环境，而不只是 DSH 运行时。安装是独立步骤，MIUI/HyperOS 上 `pm install` 可能需要用户在设备上确认。仅支持 Java 8（不支持 Kotlin、`R.*` 资源引用）。详见 `docs/APK_BUILD_TOOLCHAIN.md` 和 `docs/APK_BUILD_WIRING.md`。
 
 ## Install
 

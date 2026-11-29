@@ -18,6 +18,9 @@ WORK=${WORK:-/data/local/tmp/apkbuild-work}
 
 [ -n "$SRC" ] && [ -n "$OUT" ] || { echo "usage: build.sh <src_dir> <out_apk> [package] [activity] [label]" >&2; exit 2; }
 
+# The caller only names the output file; create its parent so a fresh path works.
+mkdir -p "$(dirname "$OUT")"
+
 rm -rf "$WORK"
 mkdir -p "$WORK/classes" "$WORK/dex"
 
