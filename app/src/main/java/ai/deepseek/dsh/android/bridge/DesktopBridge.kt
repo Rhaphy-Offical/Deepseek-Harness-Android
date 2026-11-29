@@ -259,6 +259,35 @@ class DesktopBridge(
                 ) ?: "宿主未就绪"))
             "plugin.overlay.remove" -> resolve(id, org.json.JSONObject().put("ok",
                 host?.pluginOverlayRemove(payload.optString("id")) ?: false))
+            // 设置页「内置插件」面板：一次拉取三类数据（卡片快照状态 / APK assets 清单 / 用户安装插件）。
+            // 只读，不改变 Worker 启动行为；删除仍走上面的 plugin.overlay.remove。
+            "plugin.panel.data" -> {
+                val h = host
+                val value = if (h == null) org.json.JSONObject().put("ok", false)
+                    .put("message", "宿主未就绪，无法读取插件面板")
+                else org.json.JSONObject()
+                    .put("ok", true)
+                    .put("uiStates", h.pluginCardStates(payload.optJSONArray("ids")
+                        ?: org.json.JSONArray()))
+                    .put("assets", h.pluginBuiltinInventory())
+                    .put("installed", h.pluginOverlayList())
+                resolve(id, value)
+            }
+            // scope=ui：会话插件卡片快照（仅 UI 状态）；scope=asset：APK assets 插件的本地 enabled。
+            // 两者都写 SharedPreferences，重启后保留；都不启动/停止 fiber。
+            "plugin.panel.toggle" -> {
+                val h = host
+                val scope = payload.optString("scope", "ui")
+                val target = payload.optString("id")
+                val enabled = payload.optBoolean("enabled", true)
+                val value = if (h == null) org.json.JSONObject().put("ok", false)
+                    .put("message", "宿主未就绪，无法保存插件状态")
+                else if (target.isBlank()) org.json.JSONObject().put("ok", false)
+                    .put("error", "缺少插件 id")
+                else if (scope == "asset") h.pluginBuiltinSetEnabled(target, enabled)
+                else h.pluginCardSetEnabled(target, enabled)
+                resolve(id, value)
+            }
             // 恢复入口：停用单个插件、按可疑顺序批量恢复、查看恢复日志。
             "plugin.disable" -> resolve(id, host?.pluginDisable(
                 payload.optString("id"),

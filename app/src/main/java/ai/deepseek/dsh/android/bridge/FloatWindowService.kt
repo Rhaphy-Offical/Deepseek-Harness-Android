@@ -716,9 +716,11 @@ class FloatWindowService : Service() {
         fun pendingPromptText(): String? = takePendingPrompt()?.optString("text")?.ifBlank { null }
 
         /**
-         * 把 session.history 的 events 折叠成 {role,text} 数组。
+         * 把 session.history 的 events 折叠成 {role,text,thinking?} 数组。
          * wire：`{events:[{event:{type,seq,data}}]}`；user/message 的文本在
          * data.content，assistant/message 的文本在 data.message.content。
+         * 思维链不是独立事件，而是 assistant/message 的 content 中 type=reasoning
+         * （或 thinking）的 block；单独折叠到 thinking 字段供悬浮窗展示。
          */
         private fun parseHistory(value: JSONObject): JSONArray {
             val out = JSONArray()
@@ -734,16 +736,26 @@ class FloatWindowService : Service() {
                 }
                 val content = if (role == "user") data.optJSONArray("content")
                 else data.optJSONObject("message")?.optJSONArray("content") ?: continue
-                val text = StringBuilder()
-                if (content != null) {
-                    for (j in 0 until content.length()) {
-                        val part = content.optJSONObject(j) ?: continue
-                        if (part.optString("type") == "text") text.append(part.optString("text"))
+                val answer = StringBuilder()
+                val reasoning = StringBuilder()
+                for (j in 0 until content.length()) {
+                    val part = content.optJSONObject(j) ?: continue
+                    val raw = part.optString("text").ifBlank { part.optString("content") }
+                        .ifBlank { part.optString("thinking") }
+                    if (raw.isBlank()) continue
+                    when (part.optString("type")) {
+                        "reasoning", "thinking", "redacted_thinking" -> reasoning.append(raw)
+                        "text", "output_text", "" -> answer.append(raw)
                     }
                 }
-                val trimmed = text.toString().trim()
-                if (trimmed.isNotBlank() && trimmed != "null") {
-                    out.put(JSONObject().put("role", role).put("text", trimmed.take(1_200)))
+                val text = answer.toString().trim()
+                val thinking = reasoning.toString().trim()
+                if ((text.isNotBlank() && text != "null") ||
+                    (thinking.isNotBlank() && thinking != "null")
+                ) {
+                    val item = JSONObject().put("role", role).put("text", text.take(1_200))
+                    if (thinking.isNotBlank()) item.put("thinking", thinking.take(1_600))
+                    out.put(item)
                 }
                 if (out.length() > 60) out.remove(0)
             }

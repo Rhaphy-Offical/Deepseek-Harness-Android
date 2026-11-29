@@ -21,6 +21,8 @@ package ai.deepseek.dsh.android.host
  * - UiLayoutFix.SCRIPT：仅修正 portaled 菜单定位，不改设置页内容。
  * - LatestReminderUiScript.SCRIPT：在「设备权限」面板追加 latest_reminder 可选开关；
  *   独立注入，不修改 INJECT_BRIDGE_JS 主体，避免与悬浮窗脚本冲突。
+ * - SwipeSidebarScript.SCRIPT：主界面左边缘右滑呼出侧栏、侧栏右边缘左滑收起；
+ *   只触发上游自己的 toggle，passive 监听，不改 DOM/CSS。
  *
  * LoadingUiScript.SCRIPT 不在这里拼接：它必须在 document-start 注入才能覆盖启动黑屏，
  * 由 MainActivity 单独通过 addDocumentStartJavaScript 注册（与设置页无关）。
@@ -48,6 +50,7 @@ object InjectedScripts {
             JsBridgeScript.SCRIPT + "\n" +
             ai.deepseek.dsh.android.host.PerfFix.SCRIPT + "\n" +
             UiLayoutFix.SCRIPT + "\n" +
+            SwipeSidebarScript.SCRIPT + "\n" +
             SettingsScrollFix.SCRIPT + "\n" +
             LatestReminderUiScript.SCRIPT + "\n" +
             PythonRuntimeScript.SCRIPT + "\n" +

@@ -589,15 +589,26 @@ class MainActivity : AppCompatActivity() {
                     radius: parseInt((uc && uc.borderRadius) || '20', 10) || 20,
                   };
                 }
-                function contentText(content) {
-                  if (!Array.isArray(content)) return '';
-                  var out = [];
+                // 会话块：text/output_text 是正文；reasoning/thinking 是思维链，单独折到 thinking 字段。
+                function contentParts(content) {
+                  var out = { text: '', thinking: '' };
+                  if (!Array.isArray(content)) return out;
                   for (var i = 0; i < content.length; i++) {
                     var c = content[i];
-                    if (c && (c.type === 'text' || !c.type) && typeof c.text === 'string') out.push(c.text);
+                    if (!c || typeof c !== 'object') continue;
+                    var kind = c.type || '';
+                    var value = typeof c.text === 'string' ? c.text
+                      : (typeof c.content === 'string' ? c.content
+                      : (typeof c.thinking === 'string' ? c.thinking : ''));
+                    if (!value) continue;
+                    if (kind === 'reasoning' || kind === 'thinking' || kind === 'redacted_thinking') out.thinking += value;
+                    else if (kind === 'text' || kind === 'output_text' || !kind) out.text += value;
                   }
-                  return out.join('\n').trim();
+                  out.text = out.text.trim();
+                  out.thinking = out.thinking.trim();
+                  return out;
                 }
+                function contentText(content) { return contentParts(content).text; }
                 function foldMessages(events) {
                   var out = [];
                   for (var i = 0; i < events.length; i++) {
@@ -609,8 +620,14 @@ class MainActivity : AppCompatActivity() {
                       if (ut && ut !== 'null') out.push({ role: 'user', text: ut.slice(0, MAX_CHARS) });
                     } else if (ev.type === 'assistant/message') {
                       var m = data.message || {};
-                      var at = contentText(m.content);
-                      if (at && at !== 'null') out.push({ role: 'assistant', text: at.slice(0, MAX_CHARS) });
+                      var parts = contentParts(m.content);
+                      if ((parts.text && parts.text !== 'null') || (parts.thinking && parts.thinking !== 'null')) {
+                        out.push({
+                          role: 'assistant',
+                          text: parts.text.slice(0, MAX_CHARS),
+                          thinking: parts.thinking.slice(0, MAX_CHARS)
+                        });
+                      }
                     }
                   }
                   return out.slice(-MAX_MESSAGES);
@@ -622,6 +639,22 @@ class MainActivity : AppCompatActivity() {
                 }
                 // UI 会话在前端以 session-<uuid> 标识，Worker 的 session.history 只认自己的
                 // uuid；页面 DOM 是实时会话的权威视图，作为 RPC 不可用时的可靠回退。
+                // UI 会话的思维链是 Think 折叠行（data-variant=think）；展开时正文在
+                // class 含 thinkBody 的节点，折叠时至少能拿到摘要行。
+                function readDomThinking(node) {
+                  var out = '';
+                  var rows = node.querySelectorAll('[data-variant="think"]');
+                  for (var i = 0; i < rows.length; i++) {
+                    var body = rows[i].querySelector('[class*="thinkBody"]');
+                    var value = body ? (body.textContent || '').trim() : '';
+                    if (!value) {
+                      var summary = rows[i].querySelector('[class*="summary"]');
+                      value = summary ? (summary.textContent || '').trim() : '';
+                    }
+                    if (value) out += (out ? '\n' : '') + value;
+                  }
+                  return out;
+                }
                 function readDomMessages() {
                   var out = [];
                   var nodes = document.querySelectorAll('[data-chat-flow-kind]');
@@ -630,18 +663,31 @@ class MainActivity : AppCompatActivity() {
                     var kind = n.getAttribute('data-chat-flow-kind');
                     var role = null;
                     var text = '';
+                    var thinking = '';
                     if (kind === 'user') {
                       role = 'user';
                       var u = n.querySelector('[data-slot="conversation.user.text.node"]');
                       text = u ? (u.textContent || '').trim() : (n.textContent || '').replace(/\d{1,2}月\d{1,2}日.*$/, '').trim();
                     } else if (kind === 'assistant-step' && n.getAttribute('data-chat-group-part') === 'response') {
                       role = 'assistant';
+                      thinking = readDomThinking(n);
                       text = (n.textContent || '').trim();
+                      if (thinking) {
+                        // Think 行本身已在 textContent 中，去掉一次避免正文重复整段思维链。
+                        var at = text.indexOf(thinking);
+                        if (at >= 0) text = (text.slice(0, at) + ' ' + text.slice(at + thinking.length)).replace(/\s+/g, ' ').trim();
+                      }
                     } else if (kind === 'turn-error') {
                       role = 'assistant';
                       text = (n.textContent || '').trim().slice(0, 300);
                     }
-                    if (role && text) out.push({ role: role, text: text.slice(0, MAX_CHARS) });
+                    if (role && (text || thinking)) {
+                      out.push({
+                        role: role,
+                        text: text.slice(0, MAX_CHARS),
+                        thinking: thinking.slice(0, MAX_CHARS)
+                      });
+                    }
                   }
                   return out.slice(-MAX_MESSAGES);
                 }
@@ -703,8 +749,11 @@ class MainActivity : AppCompatActivity() {
                     var messages = foldMessages(events);
                     if (!messages.length) messages = readDomMessages();
                     var tailSeq = events.length ? (events[events.length - 1].event || {}).seq || 0 : 0;
-                    var tailText = messages.length ? messages[messages.length - 1].text.slice(0, 60) : '';
-                    var signature = activeSid + '|' + tailSeq + '|' + messages.length + '|' + tailText;
+                    var tail = messages.length ? messages[messages.length - 1] : null;
+                    var tailText = tail ? tail.text.slice(0, 60) : '';
+                    var tailThinking = tail && tail.thinking ? tail.thinking.slice(0, 60) : '';
+                    // 思维链流式增长也要触发推送，否则悬浮窗只在最终答案落库后刷新。
+                    var signature = activeSid + '|' + tailSeq + '|' + messages.length + '|' + tailText + '|' + tailThinking;
                     var now = Date.now();
                     if (signature !== lastSignature || now - lastPushAt > 6000) {
                       lastSignature = signature;
@@ -725,8 +774,12 @@ class MainActivity : AppCompatActivity() {
                   pushSnapshot();
                 };
                 // transport 在 boot 完成后才就绪，持续探测直到包装成功；包装后推会话与消息。
+                // 探测保持 1s（启动阶段尽快包装），全量快照降为 2s 一次：每次 3 个 RPC，
+                // 稳态由 3 个/秒降到约 1.5 个/秒；原生 pulse 仍可随时立即刷新会话与待审批提示。
+                var floatPollTick = 0;
                 setInterval(function () {
                   wrapTransport();
+                  if (++floatPollTick % 2 !== 0) return;
                   if (window.__DSH_TRANSPORT__ && window.__DSH_TRANSPORT__.__dshFloatWrapped) {
                     pushSnapshot();
                   }
@@ -1363,7 +1416,11 @@ class MainActivity : AppCompatActivity() {
               // 全局插件 = host/repository 层；当前 DSH 源码没有该分组的条目，原样呈现空态，
               // 不把上面的会话插件复制进这一组。
               var GLOBAL_PLUGINS = [];
-              var PLUGIN_STATE = { query: '', expanded: {}, renderedSig: '' };
+              var PLUGIN_STATE = {
+                query: '', expanded: {}, renderedSig: '',
+                // 开关状态：uiStates=会话插件卡片快照（预设层 id）；assets=APK 打包插件（PluginManager entryId）
+                uiStates: {}, assets: [], installed: [], dataLoaded: false, dataVersion: 0, status: ''
+              };
               // 像素级对齐：所有排版/颜色/控件表面都从同一个 dialog 的原生设置元素读取，
               // 不在 JS 里写死字号、字重、行高、颜色、圆角或边框值。原生内容由 React 重建，
               // 因此每次 panel render 都重新采样并复制一次。
@@ -1417,7 +1474,7 @@ class MainActivity : AppCompatActivity() {
                 Array.prototype.forEach.call(panel.querySelectorAll('[data-dsh-plugin-search],[data-dsh-plugin-mode]'),
                   function (el) { dshCopyComputedStyle(s.selector, el, DS_FIELD); });
                 // 卡片表面复用原生 stepper，卡片内边距取原生 row + selector，卡片间距取原生 row 的 gap。
-                Array.prototype.forEach.call(panel.querySelectorAll('[data-dsh-plugin-row]'), function (card) {
+                Array.prototype.forEach.call(panel.querySelectorAll('[data-dsh-plugin-row],[data-dsh-plugin-panel-row]'), function (card) {
                   dshCopyComputedStyle(s.stepper, card, ['background-color', 'border-top-left-radius', 'border-top-right-radius',
                     'border-bottom-left-radius', 'border-bottom-right-radius', 'border-top-width', 'border-right-width',
                     'border-bottom-width', 'border-left-width', 'border-top-style', 'border-right-style',
@@ -1433,7 +1490,7 @@ class MainActivity : AppCompatActivity() {
                   dshCopyComputedStyle(s.stepper, chip, ['background-color', 'border-top-left-radius', 'border-top-right-radius',
                     'border-bottom-left-radius', 'border-bottom-right-radius']);
                 });
-                Array.prototype.forEach.call(panel.querySelectorAll('[data-dsh-plugin-expand]'),
+                Array.prototype.forEach.call(panel.querySelectorAll('[data-dsh-plugin-expand],[data-dsh-plugin-action]'),
                   function (el) { dshCopyComputedStyle(s.expander, el, DS_TYPO); });
               }
               function pluginPanelCard(item) {
@@ -1467,18 +1524,31 @@ class MainActivity : AppCompatActivity() {
                 chip.setAttribute('data-dsh-plugin-chip', '1');
                 chip.style.cssText = 'padding:2px 8px;';
                 chips.appendChild(chip);
-                if (item[3]) {
-                  var status = document.createElement('span');
-                  status.textContent = item[3];
-                  status.setAttribute('data-dsh-plugin-chip', '1');
-                  status.style.cssText = 'padding:2px 8px;';
-                  chips.appendChild(status);
-                }
+                var id = item[2];
+                var enabled = pluginCardEnabled(item);
+                // 快照里标「已停用」的条目默认关闭；用户点过开关后以 SharedPreferences 为准。
+                var status = document.createElement('span');
+                status.textContent = enabled ? '' : '已停用';
+                status.setAttribute('data-dsh-plugin-chip', '1');
+                status.setAttribute('data-dsh-plugin-state-chip', '1');
+                status.style.cssText = 'padding:2px 8px;';
+                if (status.textContent) chips.appendChild(status);
+                var toggle = document.createElement('button');
+                toggle.type = 'button';
+                toggle.textContent = enabled ? '停用' : '启用';
+                toggle.setAttribute('data-dsh-plugin-toggle', '1');
+                toggle.setAttribute('data-scope', 'ui');
+                toggle.setAttribute('data-id', id);
+                toggle.style.cssText = 'font:inherit;font-size:11px;padding:2px 8px;cursor:pointer;';
+                toggle.onclick = function () {
+                  var p = card.closest ? card.closest('[data-dsh-plugin-panel]') : null;
+                  pluginToggle(p, 'ui', id, !enabled, toggle, status);
+                };
+                chips.appendChild(toggle);
                 card.appendChild(chips);
                 var detail = document.createElement('div');
-                var id = item[2];
                 detail.setAttribute('data-dsh-plugin-detail', '1');
-                detail.textContent = '标识：' + id + (item[3] ? ' · 状态：' + item[3] : '');
+                detail.textContent = '标识：' + id + (enabled ? '' : ' · 状态：已停用');
                 // 展开态保存在共享状态里：卡片被重绘（tab 切回 / React 重建 / 搜索过滤）
                 // 时必须恢复，否则「标识：」一闪就被新节点带回 display:none。
                 detail.style.cssText = (PLUGIN_STATE.expanded[id] ? '' : 'display:none;') + 'margin-top:6px;';
@@ -1493,8 +1563,210 @@ class MainActivity : AppCompatActivity() {
               }
               function pluginPanelMatches(item, q) {
                 if (!q) return true;
-                var hay = (item[0] + ' ' + item[1] + ' ' + item[2] + ' ' + item[3]).toLowerCase();
+                var hay = (item[0] + ' ' + item[1] + ' ' + item[2] + ' ' + item[3] +
+                  (pluginCardEnabled(item) ? '' : ' 已停用')).toLowerCase();
                 return hay.indexOf(q.toLowerCase()) >= 0;
+              }
+              function pluginCardEnabled(item) {
+                var id = item[2];
+                if (Object.prototype.hasOwnProperty.call(PLUGIN_STATE.uiStates, id)) {
+                  return !!PLUGIN_STATE.uiStates[id];
+                }
+                return !(item[3] && item[3].indexOf('已停用') >= 0);
+              }
+              function pluginStatus(panel, text) {
+                var el = panel && panel.querySelector('[data-dsh-plugin-status]');
+                if (el) el.textContent = text || '';
+                PLUGIN_STATE.status = text || '';
+              }
+              /** 一次性读取卡片状态 + APK assets 清单 + 用户安装插件；失败时面板保持可用但开关会报错。 */
+              function pluginPanelData(panel, force) {
+                if (!panel || !panel.isConnected) return;
+                if (PLUGIN_STATE.dataLoaded && !force) { pluginPanelRender(panel); return; }
+                if (typeof window.__DSH_POST__ !== 'function') {
+                  pluginStatus(panel, '插件桥接未就绪，开关暂不可用');
+                  return;
+                }
+                var ids = [];
+                SESSION_PLUGINS.concat(GLOBAL_PLUGINS).forEach(function (item) {
+                  if (ids.indexOf(item[2]) < 0) ids.push(item[2]);
+                });
+                pluginStatus(panel, '正在加载插件状态…');
+                Promise.resolve().then(function () {
+                  return window.__DSH_POST__('plugin.panel.data', { ids: ids });
+                }).then(function (r) {
+                  if (!panel.isConnected) return;
+                  if (!r || r.ok !== true) {
+                    pluginStatus(panel, '插件状态加载失败：' + ((r && r.message) || '未知错误'));
+                    return;
+                  }
+                  var states = (r.uiStates && typeof r.uiStates === 'object') ? r.uiStates : {};
+                  PLUGIN_STATE.uiStates = states;
+                  PLUGIN_STATE.assets = Array.isArray(r.assets) ? r.assets : [];
+                  PLUGIN_STATE.installed = r.installed && Array.isArray(r.installed.items)
+                    ? r.installed.items : (Array.isArray(r.installed) ? r.installed : []);
+                  PLUGIN_STATE.dataLoaded = true;
+                  PLUGIN_STATE.dataVersion++;
+                  pluginStatus(panel, '');
+                  pluginPanelRender(panel);
+                }, function (e) {
+                  if (!panel.isConnected) return;
+                  pluginStatus(panel, '插件状态加载失败：' + String((e && e.message) || e));
+                });
+              }
+              /** 统一开关：scope=ui 是会话插件卡片快照；scope=asset 是 APK assets 插件的本地 enabled。 */
+              function pluginToggle(panel, scope, id, enabled, btn, chip) {
+                if (!id) { pluginStatus(panel, '缺少插件 id，无法保存状态'); return; }
+                if (btn) btn.disabled = true;
+                pluginStatus(panel, '正在保存插件状态…');
+                Promise.resolve().then(function () {
+                  return window.__DSH_POST__('plugin.panel.toggle',
+                    { scope: scope, id: id, enabled: !!enabled });
+                }).then(function (r) {
+                  if (btn) btn.disabled = false;
+                  if (!panel.isConnected) return;
+                  if (!r || r.ok === false) {
+                    pluginStatus(panel, '保存失败：' + ((r && (r.error || r.message)) || '未知错误'));
+                    return;
+                  }
+                  if (scope === 'ui') {
+                    PLUGIN_STATE.uiStates[id] = !!enabled;
+                  } else {
+                    for (var i = 0; i < PLUGIN_STATE.assets.length; i++) {
+                      if (PLUGIN_STATE.assets[i] && PLUGIN_STATE.assets[i].entryId === id) {
+                        PLUGIN_STATE.assets[i].enabled = !!enabled;
+                        break;
+                      }
+                    }
+                  }
+                  if (chip) {
+                    chip.textContent = enabled ? (scope === 'ui' ? '' : '启用中') : (scope === 'ui' ? '已停用' : '已禁用');
+                    chip.style.display = chip.textContent ? '' : 'none';
+                  }
+                  if (btn) btn.textContent = enabled ? '停用' : '启用';
+                  var what = scope === 'ui' ? '会话插件' : 'APK 内置插件';
+                  pluginStatus(panel, '已' + (enabled ? '启用' : '停用') + what + '：' + id +
+                    '（本地状态，重载/重启生效；APK 内置文件不可删除）');
+                }, function (e) {
+                  if (btn) btn.disabled = false;
+                  if (!panel.isConnected) return;
+                  pluginStatus(panel, '保存失败：' + String((e && e.message) || e));
+                });
+              }
+              /** 用户安装的 overlay 插件：真正从 overlay store 与启用列表移除。 */
+              function pluginRemove(panel, id) {
+                if (!id) { pluginStatus(panel, '缺少插件 id，无法删除'); return; }
+                pluginStatus(panel, '正在删除插件…');
+                Promise.resolve().then(function () {
+                  return window.__DSH_POST__('plugin.overlay.remove', { id: id });
+                }).then(function (r) {
+                  if (!panel.isConnected) return;
+                  if (!r || r.ok === false) {
+                    pluginStatus(panel, '删除失败：' + ((r && r.error) || '未知错误'));
+                    return;
+                  }
+                  pluginStatus(panel, '已删除：' + id + '，请重载页面后验证');
+                  pluginPanelData(panel, true);
+                }, function (e) {
+                  if (!panel.isConnected) return;
+                  pluginStatus(panel, '删除失败：' + String((e && e.message) || e));
+                });
+              }
+              function pluginPanelActionRow(panel, title, desc, id, scope, enabled, removable) {
+                var row = document.createElement('div');
+                // 不用 data-dsh-plugin-row：既有审计脚本按该属性统计 29 张会话卡片。
+                row.setAttribute('data-dsh-plugin-panel-row', id);
+                row.style.cssText = 'position:relative;';
+                var head = document.createElement('div');
+                head.style.cssText = 'display:flex;align-items:center;gap:8px;';
+                var name = document.createElement('div');
+                name.textContent = title;
+                name.setAttribute('data-dsh-plugin-card-title', '1');
+                name.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+                head.appendChild(name);
+                var chip = document.createElement('span');
+                chip.setAttribute('data-dsh-plugin-chip', '1');
+                chip.setAttribute('data-dsh-plugin-state-chip', '1');
+                chip.style.cssText = 'padding:2px 8px;';
+                // 用「启用中/已禁用」避免与会话快照的「已停用」chip 计数混淆。
+                chip.textContent = enabled ? '启用中' : '已禁用';
+                head.appendChild(chip);
+                row.appendChild(head);
+                if (desc) {
+                  var d = document.createElement('div');
+                  d.textContent = desc;
+                  d.setAttribute('data-dsh-plugin-card-desc', '1');
+                  d.style.cssText = 'margin:4px 0 6px;';
+                  row.appendChild(d);
+                }
+                var actions = document.createElement('div');
+                actions.style.cssText = 'display:flex;gap:8px;align-items:center;margin-top:6px;';
+                var btn = document.createElement('button');
+                btn.type = 'button';
+                btn.textContent = removable ? '删除' : (enabled ? '停用' : '启用');
+                btn.setAttribute('data-dsh-plugin-action', '1');
+                btn.setAttribute(removable ? 'data-dsh-plugin-remove' : 'data-dsh-plugin-toggle', '1');
+                btn.setAttribute('data-scope', scope);
+                btn.setAttribute('data-id', id);
+                btn.style.cssText = 'font:inherit;font-size:11px;padding:2px 8px;cursor:pointer;';
+                btn.onclick = function () {
+                  if (removable) pluginRemove(panel, id);
+                  else pluginToggle(panel, scope, id, !enabled, btn, chip);
+                };
+                actions.appendChild(btn);
+                var hint = document.createElement('span');
+                hint.textContent = removable ? '删除后需重载；不可恢复' : '仅本地状态；APK 内置不可删除';
+                hint.setAttribute('data-dsh-plugin-card-desc', '1');
+                hint.style.cssText = 'font-size:11px;opacity:.75;';
+                actions.appendChild(hint);
+                row.appendChild(actions);
+                return row;
+              }
+              function pluginPanelRenderAssets(panel, q) {
+                var list = panel.querySelector('[data-dsh-plugin-asset-list]');
+                if (!list) return;
+                list.innerHTML = '';
+                var rows = PLUGIN_STATE.assets.filter(function (it) {
+                  return !q || String((it && (it.moduleName || it.name || it.entryId)) || '').toLowerCase().indexOf(q) >= 0 ||
+                    String((it && it.entryId) || '').toLowerCase().indexOf(q) >= 0;
+                });
+                if (!rows.length) {
+                  var empty = document.createElement('div');
+                  empty.textContent = q ? '没有匹配的插件。' : '未读取到 APK 内置插件清单。';
+                  empty.setAttribute('data-dsh-plugin-empty', '1');
+                  list.appendChild(empty);
+                  return;
+                }
+                rows.forEach(function (it) {
+                  var id = String((it && it.entryId) || '');
+                  var title = String((it && (it.moduleName || it.name || it.entryId)) || '未命名插件');
+                  var desc = String((it && it.assetPath) || '');
+                  list.appendChild(pluginPanelActionRow(panel, title, desc, id, 'asset', !!it.enabled, false));
+                });
+              }
+              function pluginPanelRenderInstalled(panel, q) {
+                var list = panel.querySelector('[data-dsh-plugin-installed-list]');
+                if (!list) return;
+                list.innerHTML = '';
+                var rows = PLUGIN_STATE.installed.filter(function (it) {
+                  return !q || String((it && (it.name || it.id)) || '').toLowerCase().indexOf(q) >= 0 ||
+                    String((it && it.id) || '').toLowerCase().indexOf(q) >= 0;
+                });
+                if (!rows.length) {
+                  var empty = document.createElement('div');
+                  empty.textContent = q ? '没有匹配的插件。' : '暂无用户安装的插件。';
+                  empty.setAttribute('data-dsh-plugin-empty', '1');
+                  list.appendChild(empty);
+                  return;
+                }
+                rows.forEach(function (it) {
+                  var id = String((it && it.id) || '');
+                  var title = String((it && (it.name || it.id)) || '未命名插件');
+                  var bits = [];
+                  if (it && it.path) bits.push(String(it.path));
+                  if (it && it.size) bits.push(String(it.size) + ' B');
+                  list.appendChild(pluginPanelActionRow(panel, title, bits.join(' · '), id, 'installed', true, true));
+                });
               }
               function pluginPanelRender(panel) {
                 var sessionList = panel.querySelector('[data-dsh-plugin-session-list]');
@@ -1506,7 +1778,7 @@ class MainActivity : AppCompatActivity() {
                 // 重建会产生 childList 变更，触发设置页 MutationObserver →
                 // dshInstallSettingsPanels → dshSetPanel → 再次重建的死循环，
                 // 每 ~90ms 把展开的「标识：」节点清掉并让卡片闪烁错位。
-                var sig = q + '|' + SESSION_PLUGINS.length + '|' + GLOBAL_PLUGINS.length;
+                var sig = q + '|' + SESSION_PLUGINS.length + '|' + GLOBAL_PLUGINS.length + '|' + PLUGIN_STATE.dataVersion;
                 if (panel.__dshPluginRenderSig === sig) {
                   pluginPanelApplyNativeStyles(panel);
                   return;
@@ -1533,11 +1805,15 @@ class MainActivity : AppCompatActivity() {
                   gempty.style.cssText = 'padding:8px 0;';
                   globalList.appendChild(gempty);
                 }
+                pluginPanelRenderAssets(panel, q);
+                pluginPanelRenderInstalled(panel, q);
                 pluginPanelApplyNativeStyles(panel);
+                pluginStatus(panel, PLUGIN_STATE.status);
               }
-              function pluginPanelRefresh(panel) {
+              function pluginPanelRefresh(panel, force) {
                 if (!panel || !panel.isConnected) return;
                 pluginPanelRender(panel);
+                pluginPanelData(panel, !!force);
               }
               function dshMakePluginPanel(contentClass) {
                 var panel = document.createElement('section');
@@ -1560,6 +1836,9 @@ class MainActivity : AppCompatActivity() {
                 topSearch.setAttribute('data-dsh-plugin-search', 'top');
                 topSearch.style.cssText = 'width:100%;box-sizing:border-box;margin-bottom:12px;';
                 panel.appendChild(topSearch);
+                var status = textNode('', 'font-size:12px;line-height:18px;min-height:18px;margin:0 0 10px;',
+                  'data-dsh-plugin-status');
+                panel.appendChild(status);
                 var groups = document.createElement('div');
                 groups.style.cssText = 'display:flex;flex-direction:column;gap:16px;';
                 // 分组 1：会话插件
@@ -1601,6 +1880,26 @@ class MainActivity : AppCompatActivity() {
                 globalList.setAttribute('data-dsh-plugin-global-list', '');
                 global.appendChild(globalList);
                 groups.appendChild(global);
+                // 分组 3：APK assets 打包插件。与会话插件快照分开，不合并、不冒充 fiber 状态。
+                var assets = document.createElement('div');
+                assets.setAttribute('data-dsh-plugin-group', 'assets');
+                assets.appendChild(textNode('APK 内置插件', 'margin-bottom:8px;', 'data-dsh-plugin-group-title'));
+                assets.appendChild(textNode('停用仅保存本地状态；APK 内置文件不可删除。',
+                  'margin-bottom:8px;', 'data-dsh-plugin-group-desc'));
+                var assetList = document.createElement('div');
+                assetList.setAttribute('data-dsh-plugin-asset-list', '');
+                assets.appendChild(assetList);
+                groups.appendChild(assets);
+                // 分组 4：用户安装的 VFS overlay 插件；这里提供真正的删除入口。
+                var installed = document.createElement('div');
+                installed.setAttribute('data-dsh-plugin-group', 'installed');
+                installed.appendChild(textNode('已安装的插件', 'margin-bottom:8px;', 'data-dsh-plugin-group-title'));
+                installed.appendChild(textNode('从 VFS overlay 安装；删除后需重载页面，且不可恢复。',
+                  'margin-bottom:8px;', 'data-dsh-plugin-group-desc'));
+                var installedList = document.createElement('div');
+                installedList.setAttribute('data-dsh-plugin-installed-list', '');
+                installed.appendChild(installedList);
+                groups.appendChild(installed);
                 panel.appendChild(groups);
                 // 两个搜索框共享同一个查询状态，输入时同步另一框并过滤两组卡片。
                 [topSearch, groupSearch].forEach(function (input) {

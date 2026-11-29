@@ -52,7 +52,10 @@ object ModelPickerStyleScript {
 
   // WebView 不支持 anchor()：上游菜单的 left:12px / right:anchor(right) / bottom:calc(anchor(top))
   // 会让菜单跑飞或压成一条。把每个模型菜单归位到 trigger 上方，宽度贴合内容。
+  // menusPresent 同时作为兜底 ticker 的开关：只有菜单存在时才需要周期复检。
+  var menusPresent = false;
   function fixMenus() {
+    menusPresent = false;
     try {
       var trigger = document.querySelector('[class*="XgL0oq_trigger"]');
       if (!trigger) return;
@@ -60,7 +63,9 @@ object ModelPickerStyleScript {
       if (tr.width === 0) return;
 
       // 只处理模型菜单 XgL0oq_menu；通用 surface 属于所有弹层，碰了就会让所有菜单跑到右下角。
-      Array.prototype.forEach.call(document.querySelectorAll('[class*="XgL0oq_menu"]'), function (menu) {
+      var menus = document.querySelectorAll('[class*="XgL0oq_menu"]');
+      menusPresent = menus.length > 0;
+      Array.prototype.forEach.call(menus, function (menu) {
         // 关键：上游 groups 是 position:fixed（锚点定位），会脱离卡片浮在页面别处。
         // 改回 static 让它回到卡片内正常文档流，文字才会落在白底里。
         Array.prototype.forEach.call(menu.querySelectorAll('[class*="XgL0oq_groups"]'), function (g) {
@@ -91,12 +96,38 @@ object ModelPickerStyleScript {
       });
     } catch (e) {}
   }
+  // MutationObserver 是主驱动：菜单打开/关闭、属性变化（style/class）都会立即触发一次
+  // fixMenus。setInterval 从“永久空转”降级为“仅在菜单存在时的兜底复检”——WebView 的
+  // anchor 定位缺失，上游可能用 rAF/transform 悄悄挪动菜单而不产生可观察的属性变化，
+  // 所以菜单打开期间保留 600ms 双保险；菜单收起后立刻停表，空闲时不再做 DOM 查询。
+  var ticker = null;
+  var TICK_MS = 600;
+  function stopTicker() {
+    if (ticker !== null) { clearInterval(ticker); ticker = null; }
+  }
+  function syncTicker() {
+    if (menusPresent) {
+      if (ticker === null) {
+        ticker = setInterval(function () {
+          // 菜单可能已被 observer 之外的路径移除；复检时兜底停表。
+          fixMenus();
+          if (!menusPresent) stopTicker();
+        }, TICK_MS);
+      }
+    } else {
+      stopTicker();
+    }
+  }
+  function onMutation() {
+    fixMenus();
+    syncTicker();
+  }
   function schedule() {
     try {
-      var mo = new MutationObserver(fixMenus);
+      var mo = new MutationObserver(onMutation);
       mo.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true, attributeFilter: ['style','class'] });
-      setInterval(fixMenus, 600);
       fixMenus();
+      syncTicker();
     } catch (e) {}
   }
   schedule();

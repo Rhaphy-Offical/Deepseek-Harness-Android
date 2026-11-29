@@ -1832,6 +1832,19 @@ internal class DshHostEngine(private val context: Context) {
     /** MCP resource 三件套：直接复用 bridge 的 session/headers/id，不再自建固定 id=1 连接。 */
     private val mcpResources = McpResources(mcpBridge)
     private val pluginManager = PluginManager(context) { workspacePath() }
+
+    /** 设置面板专用只读/写入口；保持 PluginManager 实例私有，UI 不接触工具执行路径。 */
+    /** 插件管理器的真实清单（区别于 assets 静态扫描的 pluginInventory(): JSONObject）。 */
+    fun pluginManagerInventory(): org.json.JSONArray = pluginManager.inventory()
+
+    fun pluginSetEnabled(entryId: String, enabled: Boolean): org.json.JSONObject =
+        pluginManager.setEnabled(entryId, enabled)
+
+    fun pluginUiStates(ids: org.json.JSONArray): org.json.JSONObject = pluginManager.uiStates(ids)
+
+    fun pluginSetUiState(id: String, enabled: Boolean): org.json.JSONObject =
+        pluginManager.setUiState(id, enabled)
+
     private val workflowTools = WorkflowTools().apply { workspacePath = { workspacePath() } }
     /**
      * 工具执行会话按线程隔离：executeTool 入口显式设置、出口清除。

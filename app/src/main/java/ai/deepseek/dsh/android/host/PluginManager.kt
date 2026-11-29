@@ -72,7 +72,40 @@ class PluginManager(
 
     private fun stateKey(entryId: String): String = "enabled:$entryId"
 
+    /**
+     * 「内置插件」设置卡片快照的 UI 状态键。与 [stateKey] 分开存放：
+     * 29 个会话插件条目来自 Agent 预设快照，不是 [bundledPlugins] 的 asset entryId，
+     * 也不能据此声称真正停掉了 VFS 内的 fiber。这里只持久化用户在卡片上的选择，
+     * 重载/重启后由面板读回并显示在 chip 上；真实停用 overlay 仍走恢复中心。
+     */
+    private fun uiStateKey(entryId: String): String = "ui-builtin-enabled:$entryId"
+
     private fun isEnabled(entryId: String): Boolean = prefs.getBoolean(stateKey(entryId), true)
+
+    /** 读取设置面板卡片快照的启用状态；未设置返回 null（由 UI 用自己的默认值）。 */
+    fun uiStates(ids: JSONArray): JSONObject = JSONObject().also { out ->
+        for (i in 0 until ids.length()) {
+            val id = ids.optString(i)
+            if (id.isNotBlank() && prefs.contains(uiStateKey(id))) {
+                out.put(id, prefs.getBoolean(uiStateKey(id), true))
+            }
+        }
+    }
+
+    /** 持久化一张内置插件卡片的启用状态；只影响 UI 快照，不启动/停止任何 fiber。 */
+    fun setUiState(entryId: String, enabled: Boolean): JSONObject {
+        if (entryId.isBlank()) {
+            return JSONObject().put("ok", false).put("error", "缺少插件 id")
+        }
+        prefs.edit().putBoolean(uiStateKey(entryId), enabled).commit()
+        return JSONObject()
+            .put("ok", true)
+            .put("id", entryId)
+            .put("enabled", enabled)
+            .put("persisted", true)
+            .put("effect", "ui-state-only")
+            .put("note", "仅持久化设置面板卡片状态；不会停止 VFS 内的插件。用户安装的插件请用删除/恢复入口。")
+    }
 
     private fun pluginRow(plugin: BundledPlugin): JSONObject {
         val enabled = isEnabled(plugin.entryId)

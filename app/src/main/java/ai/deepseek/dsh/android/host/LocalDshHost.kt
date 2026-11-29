@@ -426,6 +426,22 @@ class LocalDshHost(private val context: Context) {
 
     fun pluginOverlayRemove(id: String): Boolean = pluginOverlays.remove(id)
 
+    // ---- 设置页「内置插件」面板：读状态 + 持久化开关，不触碰工具执行 ----
+
+    /** APK assets 内打包插件清单（含 SharedPreferences 中持久化的 enabled）。 */
+    fun pluginBuiltinInventory(): org.json.JSONArray = engine.pluginManagerInventory()
+
+    /** 内置 asset 插件的本地启用状态；不启动/停止 fiber，仅 inventory/describe 可见。 */
+    fun pluginBuiltinSetEnabled(id: String, enabled: Boolean): org.json.JSONObject =
+        engine.pluginSetEnabled(id, enabled)
+
+    /** 会话插件卡片快照（预设层 id）的启用状态；未持久化的 id 不返回。 */
+    fun pluginCardStates(ids: org.json.JSONArray): org.json.JSONObject = engine.pluginUiStates(ids)
+
+    /** 持久化一张会话插件卡片的开关；只影响 UI 快照。 */
+    fun pluginCardSetEnabled(id: String, enabled: Boolean): org.json.JSONObject =
+        engine.pluginSetUiState(id, enabled)
+
     // ---- 插件启动失败恢复：页面与 Worker 都不可用时仍可调用 ----
 
     /** 记录一次 boot 失败，并从错误文本推断可疑 overlay。 */
@@ -603,16 +619,51 @@ class LocalDshHost(private val context: Context) {
     /**
      * APK assets 是只读且进程内不变的；启动期 WebView 会重复取同一批 html/js/css。
      * 原路径每次请求都 open() 探测候选再 open().readBytes()，这里缓存“小资源”的
-     * 解析结果与字节，命中后不再触碰 assets。大归档（vfs-image.tar.gz 等）只读一次，
-     * 用大小上限排除，避免把十几个 MB 的镜像常驻堆内存。
-     * HTTP 响应仍由 [send] 统一带 Cache-Control: no-store，浏览器侧缓存语义不变。
+     * 解析结果与字节，命中后不再触碰 assets。
+     *
+     * 大归档（vfs-image.tar.gz.bin，约 13.66 MB）超过普通单文件上限，单独走一个
+     * “单槽”缓存：只保留最近读取的一条大资源，命中后不再从 assets 重复读 13 MB；
+     * 条目绑定 APK 版本指纹，升级后自动失效。用双检锁保证页面与 Worker 几乎同时
+     * 请求时只读一次 assets。HTTP 响应仍由 [send] 统一带 Cache-Control: no-store，
+     * 浏览器侧缓存语义不变。
      */
     private class CachedAsset(val bytes: ByteArray, val contentType: String)
+    /** 大资源单槽条目；stamp 变化即失效（APK 升级 / assets 变更）。 */
+    private class LargeAssetEntry(val stamp: String, val path: String, val asset: CachedAsset)
     private val staticAssetCache = ConcurrentHashMap<String, CachedAsset>()
     private val cachedAssetBytes = AtomicLong(0)
+    @Volatile private var largeAssetCache: LargeAssetEntry? = null
+    private val largeAssetLock = Any()
+
+    /** 进程内不变的 APK 指纹；进程重启（含升级）后自然重建。 */
+    private val apkStamp: String by lazy {
+        try {
+            val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+            "${pi.longVersionCode}@${pi.lastUpdateTime}"
+        } catch (e: Exception) {
+            "unknown"
+        }
+    }
+
+    /** 只有已知大归档走单槽缓存；index-*.js 由提高后的普通单文件上限覆盖。 */
+    private fun isLargeAssetPath(path: String): Boolean = path.contains("vfs-image.tar.gz")
 
     private fun loadStaticAsset(path: String): CachedAsset? {
         staticAssetCache[path]?.let { return it }
+        largeAssetCache?.let { if (it.stamp == apkStamp && it.path == path) return it.asset }
+
+        // 大资源双检锁：页面与 Worker 几乎同时取 13 MB 镜像时，避免两次 assets 读取。
+        if (isLargeAssetPath(path)) {
+            return synchronized(largeAssetLock) {
+                largeAssetCache?.let { if (it.stamp == apkStamp && it.path == path) it.asset else null }
+                    ?: readStaticAsset(path, large = true)
+            }
+        }
+        return readStaticAsset(path, large = false)
+    }
+
+    /** 真正从 assets 读取（探测优先级、字节与 MIME 判定不变），按容量决定是否入缓存。 */
+    private fun readStaticAsset(path: String, large: Boolean): CachedAsset? {
         val assetPath = if (path == "/" || path.isEmpty()) "index.html" else path.trimStart('/')
         // VFS 镜像以 .bin 存放，避免 aapt 把 .tar.gz 解压成 .tar；同时兼容旧命名。
         val candidates = mutableListOf(assetPath)
@@ -633,7 +684,11 @@ class LocalDshHost(private val context: Context) {
         val stream = opened ?: return null
         val bytes = stream.use { it.readBytes() }
         val entry = CachedAsset(bytes, mimeOf(actual))
-        if (bytes.size <= MAX_CACHED_ASSET_BYTES &&
+        if (large) {
+            if (bytes.size <= MAX_LARGE_ASSET_BYTES) {
+                largeAssetCache = LargeAssetEntry(apkStamp, path, entry)
+            }
+        } else if (bytes.size <= MAX_CACHED_ASSET_BYTES &&
             cachedAssetBytes.get() + bytes.size <= MAX_CACHED_ASSET_TOTAL_BYTES
         ) {
             if (staticAssetCache.putIfAbsent(path, entry) == null) {
@@ -1826,9 +1881,14 @@ class LocalDshHost(private val context: Context) {
         private const val PORT = 3080
         /** keep-alive 空闲超时：到期释放被占住的线程，避免 cachedThreadPool 无限膨胀。 */
         private const val SOCKET_IDLE_TIMEOUT_MS = 30_000
-        /** 只缓存小资源；大归档（vfs-image.tar.gz 等）按字节上限排除，避免堆常驻十几 MB。 */
-        private const val MAX_CACHED_ASSET_BYTES = 1 * 1024 * 1024
+        /**
+         * 普通小资源缓存：单文件上限提到 1.5 MiB 以覆盖 index-*.js（1.21 MB），
+         * 总量仍保持 8 MiB。大归档不进此缓存，改走 largeAssetCache 单槽。
+         */
+        private const val MAX_CACHED_ASSET_BYTES = 1536 * 1024
         private const val MAX_CACHED_ASSET_TOTAL_BYTES = 8 * 1024 * 1024
+        /** 大资源单槽上限：vfs-image.tar.gz.bin 约 13.66 MB，16 MiB 可覆盖。 */
+        private const val MAX_LARGE_ASSET_BYTES = 16 * 1024 * 1024
         private const val COMBINE_WRITE_BYTES = 64 * 1024
 
         /** 无需本机凭证的最小只读集合；其余一律视为提权 RPC。 */
