@@ -19,9 +19,12 @@ package ai.deepseek.dsh.android.host
  *
  * 与 [SwipeSidebarScript] 共存：
  * - 两者都是 document 上的 passive 监听，都不 preventDefault。
- * - 折叠态屏幕左边缘、展开态侧栏右边缘与抽屉遮罩范围归侧栏手势，本脚本不接；
+ * - 折叠态屏幕左边缘、展开态左侧栏右边缘与抽屉遮罩范围归左侧栏手势；
+ *   屏幕右边缘、展开态右侧栏左边缘归右侧栏手势；本脚本都不接。
  *   阈值从 __DSH_SIDEBAR_SWIPE_ZONE__ 读取（SwipeSidebarScript 先注入），避免硬编码漂移。
  * - 多指（缩放等）任一方都作废。
+ * - SwipeSidebarScript 先注册，touchstart 时把侧栏/右栏几何写到
+ *   `__DSH_SWIPE_ZONE_GEOMETRY__`；本脚本同帧直接复用，避免重复 querySelector/gBCR。
  */
 object TouchContextMenuScript {
 
@@ -57,12 +60,32 @@ object TouchContextMenuScript {
   }
 
   // 侧栏手势专属区域：阈值取 SwipeSidebarScript 暴露的共享值，避免两边漂移。
-  // 左边缘起步归侧栏；展开态侧栏右边缘与抽屉遮罩也归侧栏。
+  // 左边缘起步归左侧栏；展开态左侧栏右边缘与抽屉遮罩也归左侧栏。
+  // 右边缘起步与展开态右侧栏左边缘归右侧栏。
   var _zone = window.__DSH_SIDEBAR_SWIPE_ZONE__ || {};
   var SWIPE_OPEN_EDGE = _zone.openEdge || 48;
   var SWIPE_CLOSE_EDGE = _zone.closeEdge || 36;
+  var SWIPE_RIGHT_OPEN_EDGE = _zone.rightOpenEdge || 48;
+  var SWIPE_RIGHT_CLOSE_EDGE = _zone.rightCloseEdge || 36;
   function sidebarOwns(x, y) {
     try {
+      // SwipeSidebarScript 的 document 捕获监听先注册，同一次 touchstart 里几何已就绪。
+      var geo = window.__DSH_SWIPE_ZONE_GEOMETRY__;
+      if (geo && Date.now() - geo.at < 100) {
+        if (geo.hasRightCol && x >= innerWidth - SWIPE_RIGHT_OPEN_EDGE && x <= innerWidth + 2) return true;
+        if (geo.rightbar && x >= geo.rightbar.left - 2 && x <= geo.rightbar.left + SWIPE_RIGHT_CLOSE_EDGE && y >= geo.rightbar.top && y <= geo.rightbar.bottom) return true;
+        if (geo.collapsed) return x <= SWIPE_OPEN_EDGE;
+        if (geo.sidebar && x >= geo.sidebar.right - SWIPE_CLOSE_EDGE && x <= geo.sidebar.right + 2) return true;
+        if (geo.mask && x >= geo.mask.left && x <= geo.mask.right && y >= geo.mask.top && y <= geo.mask.bottom) return true;
+        return false;
+      }
+      // 独立注入（没有 swipe 脚本）时的等价回退路径。
+      var rightCol = document.querySelector('[data-rightbar-col]');
+      if (rightCol) {
+        var rr = rightCol.getBoundingClientRect();
+        if (x >= innerWidth - SWIPE_RIGHT_OPEN_EDGE && x <= innerWidth + 2) return true;
+        if (rr.width > 0 && x >= rr.left - 2 && x <= rr.left + SWIPE_RIGHT_CLOSE_EDGE && y >= rr.top && y <= rr.bottom) return true;
+      }
       if (document.querySelector('[data-sidebar-collapsed]')) return x <= SWIPE_OPEN_EDGE;
       var col = document.querySelector('[class*="sidebarCol"]');
       if (col) {
@@ -232,7 +255,10 @@ object TouchContextMenuScript {
     return {
       injected: true, longPressMs: LONG_PRESS_MS, moveTol: MOVE_TOL,
       clickSuppressMs: CLICK_SUPPRESS_MS, lastLongPressAt: lastLongPressAt,
-      swipeZone: { openEdge: SWIPE_OPEN_EDGE, closeEdge: SWIPE_CLOSE_EDGE },
+      swipeZone: {
+        openEdge: SWIPE_OPEN_EDGE, closeEdge: SWIPE_CLOSE_EDGE,
+        rightOpenEdge: SWIPE_RIGHT_OPEN_EDGE, rightCloseEdge: SWIPE_RIGHT_CLOSE_EDGE
+      },
       gestureActive: !!gesture, clickSuppressed: !!suppressHandler
     };
   };

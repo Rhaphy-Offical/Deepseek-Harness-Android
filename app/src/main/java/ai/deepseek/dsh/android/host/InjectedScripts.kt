@@ -26,7 +26,8 @@ package ai.deepseek.dsh.android.host
  * - TouchContextMenuScript.SCRIPT：触摸长按 → 合成 contextmenu（文件树行/tab/链接的右键菜单
  *   在触摸下可达），一次性抑制随后 click；与侧栏 swipe 按起始区域分流，两者都 passive。
  * - TouchFeelScript.SCRIPT：仅 coarse-pointer 下的通用按下反馈、命中区扩框、内层滚动链
- *   收敛与小字下限；不改通用弹层选择器，不改模型菜单定位。
+ *   收敛与小字下限；不改通用弹层选择器，不改模型菜单定位。侧栏动画优化以独立
+ *   style 节点注入，可用 window.__DSH_DISABLE_TOUCH_ANIM_OPT__ 关闭。
  *
  * LoadingUiScript.SCRIPT 不在这里拼接：它必须在 document-start 注入才能覆盖启动黑屏，
  * 由 MainActivity 单独通过 addDocumentStartJavaScript 注册（与设置页无关）。

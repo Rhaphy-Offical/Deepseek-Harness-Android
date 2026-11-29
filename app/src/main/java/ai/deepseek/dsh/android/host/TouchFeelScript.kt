@@ -18,6 +18,12 @@ package ai.deepseek.dsh.android.host
  * - P1：内层滚动容器 `overscroll-behavior:contain`、`touch-action:manipulation` 防御性补齐；
  *   小字（computed font-size <12px）由轻量 DOM 扫描打标后提到 12px，灰字压深到约 4.8:1。
  *
+ * 性能补充（见 _tools/SWIPE_PERF_FIX.md）：侧栏展开/收起是 grid-template-columns + width
+ * 的布局动画，平板真机每帧要重算整棵 UI 树；仅在 coarse pointer 的 Android 上把该
+ * 动画时长 0.3s 缩短到 0.16s（缓动曲线与视觉顺序不变，可用
+ * `window.__DSH_DISABLE_TOUCH_ANIM_OPT__` 关闭）。小字扫描在动画期间延后，避免与
+ * 上游 React 重渲染争主线程。
+ *
  * 边界：不改任何通用弹层选择器（如 `_59QN7a_surface`），不改模型菜单定位，不给
  * workspace / 悬浮窗 / 插件面板单独打补丁。扩框规则用 `:where()` 降到零优先级，
  * 作者样式里已有的 `position:absolute/fixed` 或 `::after` 内容不会被覆盖。
@@ -54,8 +60,18 @@ object TouchFeelScript {
     'html[data-platform="android"] [data-dsh-touch-tiny]:is([class*="description"],[class*="_tag"]){color:#6b7280!important;}' +
     '}';
 
+  // 侧栏轨道动画只缩时长，不改属性/曲线；独立 style 节点便于按需移除做 A/B。
+  var ANIM_CSS = '@media (pointer:coarse){' +
+    'html[data-platform="android"] [data-animating]{transition-duration:160ms!important;}' +
+    'html[data-platform="android"] [data-animating] [data-slot="sidebar"] > *{transition-duration:160ms!important;}' +
+    '}';
+
   var styleInstalled = false;
+  var animStyleInstalled = false;
   var tinyMarked = 0;
+  var animScansDeferred = 0;
+  var incrementalScans = 0;
+  var animRescanPending = false;
 
   function installStyle() {
     if (styleInstalled) return true;
@@ -68,6 +84,15 @@ object TouchFeelScript {
       host.appendChild(s);
       styleInstalled = true;
     } catch (e) { return false; }
+    try {
+      if (window.__DSH_DISABLE_TOUCH_ANIM_OPT__ !== true) {
+        var a = document.createElement('style');
+        a.setAttribute('data-dsh-touch-anim-opt', '');
+        a.textContent = ANIM_CSS;
+        host.appendChild(a);
+        animStyleInstalled = true;
+      }
+    } catch (e) {}
     return true;
   }
   if (!installStyle()) {
@@ -79,30 +104,64 @@ object TouchFeelScript {
   }
 
   // ---- P1-4 轻量 DOM 扫描：只给"自身带文本节点且 computed font-size < 12px"的元素打标 ----
-  function markTiny() {
+  function markOne(el) {
+    if (!el.isConnected || el.hasAttribute('data-dsh-touch-tiny')) return;
+    if (el.namespaceURI && el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return;
+    var ownText = false;
+    var nodes = el.childNodes;
+    for (var c = 0; c < nodes.length; c++) {
+      if (nodes[c].nodeType === 3 && nodes[c].nodeValue && nodes[c].nodeValue.trim()) { ownText = true; break; }
+    }
+    if (!ownText) return;
+    var cs;
+    try { cs = getComputedStyle(el); } catch (e) { return; }
+    var fs = parseFloat(cs.fontSize);
+    if (!isFinite(fs) || fs >= 12) return;
+    // 模型菜单内部不打标，避免改变已验证的菜单位置/行高。放到最后：
+    // 只有真正的候选节点才付 closest() 的代价（实测每次全文档扫描省 ~8ms）。
+    if (el.closest && el.closest('[role="menu"],[class*="XgL0oq_menu"]')) return;
+    el.setAttribute('data-dsh-touch-tiny', '');
+    tinyMarked++;
+  }
+
+  function scanTiny(root) {
+    if (!root || !root.querySelectorAll) return;
+    markOne(root);
+    var all;
+    try { all = root.querySelectorAll('*'); } catch (e) { return; }
+    for (var i = 0; i < all.length; i++) markOne(all[i]);
+  }
+
+  /**
+   * observer 只监听 childList：只需要检查新增节点子树，不再每次全文档扫描。
+   * PerfFix 的共享调度器最多保留 64 条记录，超出时退回全量避免漏标。
+   */
+  function markTiny(records) {
     if (!document.body) return;
     if (!document.documentElement || document.documentElement.getAttribute('data-platform') !== 'android') return;
-    var all;
-    try { all = document.body.querySelectorAll('*'); } catch (e) { return; }
-    for (var i = 0; i < all.length; i++) {
-      var el = all[i];
-      if (!el.isConnected || el.hasAttribute('data-dsh-touch-tiny')) continue;
-      if (el.namespaceURI && el.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;
-      // 模型菜单内部不打标，避免改变已验证的菜单位置/行高。
-      if (el.closest && el.closest('[role="menu"],[class*="XgL0oq_menu"]')) continue;
-      var ownText = false;
-      var nodes = el.childNodes;
-      for (var c = 0; c < nodes.length; c++) {
-        if (nodes[c].nodeType === 3 && nodes[c].nodeValue && nodes[c].nodeValue.trim()) { ownText = true; break; }
+    // 侧栏展开/收起期间上游 React 正在重排整棵 UI 树；此时扫描会与之争主线程。
+    // 延后到 700ms（上游 settle 是 600ms）后补一次，小字下限晚一帧出现不影响可读性。
+    if (document.querySelector('[data-animating]')) {
+      if (!animRescanPending) {
+        animRescanPending = true;
+        animScansDeferred++;
+        setTimeout(function () { animRescanPending = false; markTiny(); }, 700);
       }
-      if (!ownText) continue;
-      var cs;
-      try { cs = getComputedStyle(el); } catch (e) { continue; }
-      var fs = parseFloat(cs.fontSize);
-      if (!isFinite(fs) || fs >= 12) continue;
-      el.setAttribute('data-dsh-touch-tiny', '');
-      tinyMarked++;
+      return;
     }
+    if (!Array.isArray(records)) { scanTiny(document.body); return; }
+    var roots = [], i, j, added, n;
+    for (i = 0; i < records.length; i++) {
+      added = records[i] && records[i].addedNodes;
+      if (!added) continue;
+      for (j = 0; j < added.length; j++) {
+        n = added[j];
+        if (n && n.nodeType === 1) roots.push(n);
+      }
+    }
+    if (records.length >= 64) roots.push(document.body);
+    for (i = 0; i < roots.length; i++) scanTiny(roots[i]);
+    incrementalScans++;
   }
 
   function startScan() {
@@ -120,7 +179,9 @@ object TouchFeelScript {
   else document.addEventListener('DOMContentLoaded', startScan, { once: true });
 
   window.__DSH_TOUCH_FEEL_STATE__ = function () {
-    return { injected: true, styleInstalled: styleInstalled, tinyMarked: tinyMarked };
+    return { injected: true, styleInstalled: styleInstalled, animStyleInstalled: animStyleInstalled,
+             tinyMarked: tinyMarked, animScansDeferred: animScansDeferred,
+             incrementalScans: incrementalScans };
   };
 })();
 """.trimIndent()
