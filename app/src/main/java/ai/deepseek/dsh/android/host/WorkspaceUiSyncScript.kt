@@ -118,10 +118,17 @@ object WorkspaceUiSyncScript {
     }
 
     t.fetch = function (input, init) {
-      var url = typeof input === 'string' ? input : (input && input.url);
-      var u = String(url || '');
+      // 前端 client.js 用 new URL(...) 对象调 fetch：URL 对象只有 .href，没有 .url；
+      // Request 对象才是 .url；字符串直接用。三者都要识别，否则工作区拦截永远不命中。
+      var rawUrl = typeof input === 'string' ? input
+        : (input && (input.url || input.href || String(input)));
+      var u = String(rawUrl || '');
+
       // 带页面前缀的 /api/*（如 /preview-app/preview.html/api/present.host）归一化后再发，
       // 否则 Worker tunnel 把前缀当路由段 → 404/204（交付物面板报"无法读取主机桌面信息"）。
+      // 关键：只归一化 URL，不在这里提前 return——否则 workspace/create 的带前缀请求会被
+      // 直接透传，绕过下面的工作区同步拦截。
+      var target = u;
       try {
         var abs = new URL(u, location.href);
         // 相对 "api/x" 会解析成页面所在目录下的 /preview-app/api/x（preview.html 被当文件名替换）。
@@ -129,21 +136,27 @@ object WorkspaceUiSyncScript {
         if (abs.origin === location.origin && abs.pathname.indexOf(dir) === 0) {
           var rest = abs.pathname.slice(dir.length);
           if (rest.indexOf('api/') === 0) {
-            var normalized = '/api/' + rest.slice(4) + abs.search;
-            var next = (typeof input === 'string') ? normalized
-              : new Request(new URL(normalized, location.origin), input);
-            return orig.call(this, next, init);
+            target = '/api/' + rest.slice(4) + abs.search;
           }
         }
       } catch (e) {}
+
+      // 统一构造归一化后的请求入参（保留 URL/Request/string 的原始形态）。
+      function normalizedInput() {
+        if (target === String(rawUrl || '')) return input;
+        return (typeof input === 'string') ? target
+          : new Request(new URL(target, location.origin), input);
+      }
+      var outInput = normalizedInput();
+
       if (u.indexOf('workspace/create') < 0 || !init || typeof init.body !== 'string') {
-        return orig.apply(this, arguments);
+        return orig.call(this, outInput, init);
       }
       var body;
-      try { body = JSON.parse(init.body); } catch (e) { return orig.apply(this, arguments); }
+      try { body = JSON.parse(init.body); } catch (e) { return orig.call(this, outInput, init); }
       var req = body.payload && body.payload.args && body.payload.args.request;
       var path = req && req.path;
-      if (!isReal(path)) return orig.apply(this, arguments);
+      if (!isReal(path)) return orig.call(this, outInput, init);
 
       var title = basename(path);
       var name = safeName(title, path);
@@ -159,7 +172,7 @@ object WorkspaceUiSyncScript {
         for (var k in init) init2[k] = init[k];
         init2.body = JSON.stringify(patchedBody);
 
-        var resp = await orig.call(t, input, init2);
+        var resp = await orig.call(t, outInput, init2);
         var text = await resp.text();
         var out;
         try { out = JSON.parse(text); }
