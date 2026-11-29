@@ -100,7 +100,7 @@
 # 2026-11-28 桌宠头像破图修复 + GitHub 公开包准备
 - 头像破图根因：`<img>` 不走 window.fetch，插件路由图片经原生加载器到 Kotlin 宿主 404；且 tunnel 的 Response.blob() 损字节。
 - 修复（PluginFetchBridgeScript）：MutationObserver 把插件路由 img src 经 patched fetch 取回，`arrayBuffer()` + 显式 content-type 造 Blob（不用 r.blob()），用原始完整 src（带页面前缀）走 patched fetch 才会识别改道。真机 naturalWidth 从 0 → 256，头像正常显示。
-- 公开包 `D:\dsh plus\_public\`：双语 README（中英）、MIT LICENSE + 第三方归属、.gitignore、17 份文档、4 张真机截图（主界面含桌宠/插件页/系统权限/桌宠配置）、完整 app 源码+assets。93MB，无密钥/keystore/local.properties/日志垃圾，结构校验通过。
+- 公开包 `D:\dsh plus\_public\`：双语 README（中英）、MIT LICENSE + 第三方归属、.gitignore、22 份文档、5 张真机截图（主界面含桌宠/插件页/系统权限/桌宠配置/工具区）、完整 app 源码+assets。93MB，无密钥/keystore/local.properties/日志垃圾，结构校验通过。
 - 注：GitHub git 认证需 PAT（密码已不可用），凭证未写入任何文件。
 
 # 2026-11-28 app 内安装大插件（dsh-pet）全流式改造（真机 PASS）

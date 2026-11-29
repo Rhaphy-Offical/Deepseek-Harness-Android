@@ -1,6 +1,6 @@
 # DeepSeek Harness Android (DSHA)
 
-English · [简体中文](README_zh.md)
+[English](README.md) · 简体中文
 
 DSHA 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的**完整、忠实的 Android 移植**——不是演示版，不是精简客户端。完整的 DSH 运行时（Cordis 插件树、真实会话、Agent 循环、工具调用）在设备上的 WebWorker 中原生运行。同时作为**以 Android 为一等公民的宿主**，它对接了平台的真实能力：shell、相机、麦克风、通知、无障碍、文件等。
 

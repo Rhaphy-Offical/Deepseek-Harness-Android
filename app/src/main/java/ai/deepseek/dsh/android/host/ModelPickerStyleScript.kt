@@ -74,7 +74,9 @@ object ModelPickerStyleScript {
           el.style.setProperty('left', Math.round(tr.x) + 'px', 'important');
           el.style.setProperty('top', Math.max(8, Math.round(tr.y - r.height - (isCard ? 8 : 0))) + 'px', 'important');
           if (isCard) {
-            el.style.setProperty('width', Math.round(Math.max(240, Math.min(tr.width, 300))) + 'px', 'important');
+            // 宽度贴紧内容：fit-content 让白卡片按最长一行文字收缩，不固定 240px 留大空白。
+            el.style.setProperty('width', 'fit-content', 'important');
+            el.style.setProperty('min-width', '120px', 'important');
             el.style.setProperty('max-width', 'calc(100vw - 24px)', 'important');
           }
           el.__dshAnchorFixed = true;
