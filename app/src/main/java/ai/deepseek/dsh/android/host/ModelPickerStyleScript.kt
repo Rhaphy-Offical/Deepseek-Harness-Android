@@ -19,13 +19,17 @@ object ModelPickerStyleScript {
     'border:1px solid rgba(0,0,0,0.06)!important;' +
     'border-radius:8px!important;' +
     'padding:2px 8px!important;' +
-    'margin-left:6px!important;}' +
-    // 弹出的模型菜单：Android WebView 下 surface 背景 token 解析为空导致文字裸奔。
-    // 只补背景/边框/阴影，不改 height/min-height —— 弹出层用绝对定位，强制尺寸会让内容飘出框外。
+    'margin-left:6px!important;' +
+    'width:fit-content!important;min-width:0!important;max-width:none!important;' +
+    'white-space:nowrap!important;flex:0 0 auto!important;}' +
+    '[class*="XgL0oq_root"]{width:fit-content!important;min-width:0!important;}' +
+    // 弹出的模型菜单：Android WebView 下 surface 的展开动画卡在 9px + overflow:hidden，
+    // 导致白底只有顶部一小条、内容（3 行模型）浮在框外。强制高度包住内容 + overflow 可见。
     '[class*="XgL0oq_menu"],[class*="_59QN7a_surface"]{' +
     'background:#ffffff!important;' +
     'border:1px solid rgba(0,0,0,0.08)!important;' +
-    'box-shadow:0 8px 24px rgba(0,0,0,0.12)!important;}';
+    'box-shadow:0 8px 24px rgba(0,0,0,0.12)!important;' +
+    'height:auto!important;min-height:98px!important;overflow:visible!important;}';
   try {
     var s = document.createElement('style');
     s.setAttribute('data-dsh-model-picker-style', '');
