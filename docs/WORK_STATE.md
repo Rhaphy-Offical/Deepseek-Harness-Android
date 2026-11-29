@@ -71,9 +71,11 @@
 - 修复：新增 host/DirectoryPickerEarlyScript.kt，用 document-start（setOf("*") 主世界）提前注入 `__DSH_DIRECTORY_PICKER__`，pick() 延迟等 __DSH_POST__ 就绪并复用它调 directory.pick。真机：点添加工作区现在弹出系统原生 SAF（Redmi Pad SE 根目录全部真实文件夹），且直接打开在根目录。
 - 构建 `_build_dirpicker_early.log`，基线工作区 aaaaa。
 
-# 2026-11-29 present.host 前缀归一化修复（待统一构建）
-- 用户反馈主界面显示"无法读取主机桌面信息"。根因：dsh-client-ui-deliverables 插件经 document.baseURI 请求 `/preview-app/preview.html/api/present.host`，Kotlin 宿主只认 `/api/present.host`，带前缀的返回 204 空响应 → 插件 JSON 解析失败 → host='error' → 显示 hostError 文案。CDP 实测：/api/present.host=200 合法 JSON，带前缀=204 空。
-- 修复：PluginFetchBridgeScript.fetch wrapper 开头检测带 PAGE_ROUTE_PREFIX 的 api/ 路径，归一化为 /api/... 后走原生 fetch（宿主路由），不进 tunnel。对所有带页面前缀的 /api/* 生效（普适）。待统一 Kotlin 构建生效。
+# 2026-11-29 present.host 归一化修复（真机 PASS，纠正早前误判）
+- 症状：主界面显示"无法读取主机桌面信息"（dsh-client-ui-deliverables 的 presented.hostError）。
+- **真实根因**（CDP hook 抓到）：插件用**相对路径** `api/present.host` 请求，`new URL('api/present.host', location.href)` 在 `/preview-app/preview.html` 下解析成 **`/preview-app/api/present.host`**（URL 把 `preview.html` 当文件名替换，不是当目录）。早前误以为是 `/preview-app/preview.html/api/...`，用 `location.pathname+'/'` 做前缀匹配，根本匹配不上。
+- 修复：PluginFetchBridgeScript + WorkspaceUiSyncScript 的归一化改用**页面所在目录** `location.pathname.slice(0, lastIndexOf('/')+1)` = `/preview-app/`，把 `/preview-app/api/x` → `/api/x`。同时覆盖 window.fetch 与 transport.fetch 两层。
+- 真机：hasHostError=false；出现正常降级文案"当前会话没有可用的桌面…文件仍可在内部预览"（presented.unavailable，属上游正常设计）。构建 `_build_ph_fix2.log`。
 
 # 2026-11-29 审批文案 + 模型框样式源码修复（待统一构建）
 - 审批文案：改上游 `packages/experimental/webworker-runtime/src/client/android-context.ts` line 32/39：never=不弹窗非拒绝；完全权限直接放行、工作区内修改按 sandbox；只有显式 APPROVAL_REJECTED 才算拒绝；prompt 缺失=策略放行而非拒绝；提示调 approval_status 读当前 preset 而非假设 standard。需重建 preview 产物（build:artifacts）才生效。

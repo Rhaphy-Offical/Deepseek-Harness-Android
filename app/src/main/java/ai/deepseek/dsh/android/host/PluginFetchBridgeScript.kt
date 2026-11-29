@@ -66,8 +66,12 @@ object PluginFetchBridgeScript {
   function normalizePrefixedApi(raw) {
     try {
       var u = new URL(String(raw || ''), location.href);
-      if (u.origin === location.origin && u.pathname.indexOf(PAGE_ROUTE_PREFIX) === 0) {
-        var rest = u.pathname.slice(PAGE_ROUTE_PREFIX.length);
+      if (u.origin !== location.origin) return null;
+      // 页面在 /preview-app/preview.html；相对 "api/x" 解析成 /preview-app/api/x
+      // （URL 把 preview.html 当文件名替换）。用页面所在目录 /preview-app/ 做前缀。
+      var dir = location.pathname.slice(0, location.pathname.lastIndexOf('/') + 1);
+      if (u.pathname.indexOf(dir) === 0) {
+        var rest = u.pathname.slice(dir.length);
         if (rest.indexOf('api/') === 0) return '/api/' + rest.slice(4) + u.search;
       }
     } catch (e) {}

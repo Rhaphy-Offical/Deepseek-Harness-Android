@@ -124,9 +124,10 @@ object WorkspaceUiSyncScript {
       // 否则 Worker tunnel 把前缀当路由段 → 404/204（交付物面板报"无法读取主机桌面信息"）。
       try {
         var abs = new URL(u, location.href);
-        var basePath = location.pathname.replace(/\/$/, '') + '/';
-        if (abs.origin === location.origin && abs.pathname.indexOf(basePath) === 0) {
-          var rest = abs.pathname.slice(basePath.length);
+        // 相对 "api/x" 会解析成页面所在目录下的 /preview-app/api/x（preview.html 被当文件名替换）。
+        var dir = location.pathname.slice(0, location.pathname.lastIndexOf('/') + 1);
+        if (abs.origin === location.origin && abs.pathname.indexOf(dir) === 0) {
+          var rest = abs.pathname.slice(dir.length);
           if (rest.indexOf('api/') === 0) {
             var normalized = '/api/' + rest.slice(4) + abs.search;
             var next = (typeof input === 'string') ? normalized
