@@ -23,6 +23,10 @@ package ai.deepseek.dsh.android.host
  *   独立注入，不修改 INJECT_BRIDGE_JS 主体，避免与悬浮窗脚本冲突。
  * - SwipeSidebarScript.SCRIPT：主界面左边缘右滑呼出侧栏、侧栏右边缘左滑收起；
  *   只触发上游自己的 toggle，passive 监听，不改 DOM/CSS。
+ * - TouchContextMenuScript.SCRIPT：触摸长按 → 合成 contextmenu（文件树行/tab/链接的右键菜单
+ *   在触摸下可达），一次性抑制随后 click；与侧栏 swipe 按起始区域分流，两者都 passive。
+ * - TouchFeelScript.SCRIPT：仅 coarse-pointer 下的通用按下反馈、命中区扩框、内层滚动链
+ *   收敛与小字下限；不改通用弹层选择器，不改模型菜单定位。
  *
  * LoadingUiScript.SCRIPT 不在这里拼接：它必须在 document-start 注入才能覆盖启动黑屏，
  * 由 MainActivity 单独通过 addDocumentStartJavaScript 注册（与设置页无关）。
@@ -51,6 +55,8 @@ object InjectedScripts {
             ai.deepseek.dsh.android.host.PerfFix.SCRIPT + "\n" +
             UiLayoutFix.SCRIPT + "\n" +
             SwipeSidebarScript.SCRIPT + "\n" +
+            TouchContextMenuScript.SCRIPT + "\n" +
+            TouchFeelScript.SCRIPT + "\n" +
             SettingsScrollFix.SCRIPT + "\n" +
             LatestReminderUiScript.SCRIPT + "\n" +
             PythonRuntimeScript.SCRIPT + "\n" +

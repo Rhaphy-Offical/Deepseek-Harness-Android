@@ -210,6 +210,13 @@ class PluginAutoAdapter(
             val adapted = adaptSources(archive, parsed.name, warnings, log)
             val files = LinkedHashMap(adapted.files)
             val lowered = adapted.loweredFiles
+            // bundle/父子包插件（如 dsh-mnemon）的兄弟包不在单个 tarball 里，
+            // 从同一 registry 补齐闭包；补不齐的如实记 warning，不生成空壳 insert。
+            val initialAvailable = overlayPackageNames(files.keys) + baseImagePackages()
+            val closure = resolveNpmClosure(
+                embeddedManifest ?: manifest, parsed.name, registry, initialAvailable, warnings, log,
+            )
+            files.putAll(closure.files)
             for (entry in files.keys) {
                 if (entry.toByteArray(Charsets.UTF_8).size > 255) {
                     fail("path-too-long", "VFS 条目路径超过 ustar 限制：$entry")
@@ -220,7 +227,8 @@ class PluginAutoAdapter(
             }
             log.step("overlay 条目准备完成：${files.size} 个文件，降级 ${lowered.length()} 个")
 
-            val patchInfo = buildHomePatch(parsed.name, archive, warnings)
+            val available = overlayPackageNames(files.keys) + baseImagePackages()
+            val patchInfo = buildHomePatch(parsed.name, archive, warnings, available)
             files["home/cordis.patch.yml"] = patchInfo.first.toByteArray(Charsets.UTF_8)
             log.step("生成 home/cordis.patch.yml：来源=${patchInfo.second}，挂载行=${patchInfo.third}")
             for (w in 0 until warnings.length()) log.step("警告：${warnings.optString(w)}")
@@ -238,6 +246,9 @@ class PluginAutoAdapter(
                 .put("loweredFiles", lowered)
                 .put("rewriteCounts", adapted.rewriteCounts)
                 .put("warnings", warnings)
+                .put("dependencyClosure", JSONObject()
+                    .put("resolved", JSONArray(closure.resolved))
+                    .put("missing", JSONArray(closure.missing)))
                 .put("patchSource", patchInfo.second)
                 .put("patchRows", patchInfo.third)
                 .put("restartRequired", true)
@@ -327,6 +338,10 @@ class PluginAutoAdapter(
                 .put("absolutePath", target.absolutePath)
 
             val warnings = JSONArray()
+            if (File(target, "node_modules").isDirectory) {
+                warnings.put("插件目录含 node_modules：扫描时不整包打包，仅按 manifest dependencies 解析同名兄弟包；" +
+                    "未识别的包不会进入 overlay")
+            }
             val metadataProblem = checkMetadata(manifest, warnings)
             if (metadataProblem != null) {
                 log.step("manifest 适配检查未通过：$metadataProblem")
@@ -348,10 +363,13 @@ class PluginAutoAdapter(
 
             collectCompatWarnings(manifest, archive, warnings, log)
 
-            // 与 npm 安装路径共用同一编排。
+            // 与 npm 安装路径共用同一编排；本地安装从插件目录旁的兄弟包补依赖闭包。
             val adapted = adaptSources(archive, name, warnings, log)
             val files = LinkedHashMap(adapted.files)
             val lowered = adapted.loweredFiles
+            val initialAvailable = overlayPackageNames(files.keys) + baseImagePackages()
+            val closure = resolveWorkspaceClosure(target, root, manifest, initialAvailable, warnings, log)
+            files.putAll(closure.files)
             for (entry in files.keys) {
                 if (entry.toByteArray(Charsets.UTF_8).size > 255) {
                     fail("path-too-long", "VFS 条目路径超过 ustar 限制：$entry", plugin)
@@ -362,7 +380,8 @@ class PluginAutoAdapter(
             }
             log.step("overlay 条目准备完成：${files.size} 个文件，降级 ${lowered.length()} 个")
 
-            val patchInfo = buildHomePatch(name, archive, warnings)
+            val available = overlayPackageNames(files.keys) + baseImagePackages()
+            val patchInfo = buildHomePatch(name, archive, warnings, available)
             files["home/cordis.patch.yml"] = patchInfo.first.toByteArray(Charsets.UTF_8)
             log.step("生成 home/cordis.patch.yml：来源=${patchInfo.second}，挂载行=${patchInfo.third}")
             for (w in 0 until warnings.length()) log.step("警告：${warnings.optString(w)}")
@@ -381,6 +400,9 @@ class PluginAutoAdapter(
                 .put("loweredFiles", lowered)
                 .put("rewriteCounts", adapted.rewriteCounts)
                 .put("warnings", warnings)
+                .put("dependencyClosure", JSONObject()
+                    .put("resolved", JSONArray(closure.resolved))
+                    .put("missing", JSONArray(closure.missing)))
                 .put("patchSource", patchInfo.second)
                 .put("patchRows", patchInfo.third)
                 .put("restartRequired", true)
@@ -651,6 +673,146 @@ class PluginAutoAdapter(
         }
     }
 
+    // ---------------------------------------------------------------- 依赖闭包
+
+    /** 依赖闭包产物：已落地的 overlay 文件 + 成功/缺失清单（缺失必须如实上报）。 */
+    private data class DependencyClosure(
+        val files: Map<String, ByteArray>,
+        val resolved: List<String>,
+        val missing: List<String>,
+    )
+
+    private fun declaredDependencies(manifest: JSONObject): Set<String> = LinkedHashSet<String>().apply {
+        manifest.optJSONObject("dependencies")?.keys()?.asSequence()?.forEach { add(it) }
+    }
+
+    private fun dependencyVersion(manifest: JSONObject, name: String): String =
+        manifest.optJSONObject("dependencies")?.optString(name).orEmpty()
+
+    private fun isNonRegistrySpec(version: String): Boolean =
+        version.startsWith("workspace:") || version.startsWith("file:") ||
+            version.startsWith("link:") || version.startsWith("git")
+
+    /** 精确版本直接用，range/latest 交给 selectVersion 取注册表 latest。 */
+    private fun requestedVersion(version: String): String? =
+        if (version.matches(Regex("""^\d[0-9a-zA-Z.+-]*$"""))) version else null
+
+    /**
+     * npm 安装路径的依赖闭包：从同一个 registry 逐包下载 + 走同一套改写管线，
+     * 全部写进当前 overlay 的 `node_modules/<包名>/`。只取 JS 兄弟包，原生/
+     * Electron/Worker 内建/基线镜像已有的包跳过；预算和深度都有硬上限。
+     */
+    private fun resolveNpmClosure(
+        rootManifest: JSONObject,
+        rootName: String,
+        registry: String,
+        alreadyAvailable: Set<String>,
+        warnings: JSONArray,
+        log: ProgressLog,
+    ): DependencyClosure {
+        val files = LinkedHashMap<String, ByteArray>()
+        val resolved = ArrayList<String>()
+        val missing = ArrayList<String>()
+        val visited = HashSet<String>(alreadyAvailable).apply { add(rootName) }
+        var frontier = declaredDependencies(rootManifest).map { Triple(it, 0, rootManifest) }
+        var budget = MAX_CLOSURE_BYTES
+
+        // 按深度分层推进：先补齐全部直接兄弟包，再消费传递依赖，
+        // 避免深层依赖抢先占满 MAX_CLOSURE_PACKAGES 导致 bundle 子包缺失。
+        while (frontier.isNotEmpty() && resolved.size < MAX_CLOSURE_PACKAGES) {
+            val next = ArrayList<Triple<String, Int, JSONObject>>()
+            for ((name, depth, owner) in frontier) {
+            if (name.isBlank() || !visited.add(name)) continue
+            if (isNativeDependency(name) || name in workerBuiltins || name.startsWith("node:")) continue
+            val requested = dependencyVersion(owner, name)
+            if (isNonRegistrySpec(requested)) {
+                missing += "$name（$requested 不是 registry 包，工作区兄弟包请用本地安装路径）"
+                log.step("依赖闭包跳过：$name（非 registry spec：$requested）")
+                continue
+            }
+            try {
+                val metadata = fetchMetadata(registry, name)
+                val (version, info) = selectVersion(metadata, requestedVersion(requested))
+                val tarball = info.optJSONObject("dist")?.optString("tarball").orEmpty()
+                if (tarball.isBlank()) { missing += "$name（registry 未给出 tarball）"; continue }
+                val temp = downloadToFile(tarball, minOf(MAX_TARBALL_BYTES, budget))
+                val archive = try {
+                    extractTarGzStream(java.io.FileInputStream(temp))
+                } finally {
+                    temp.delete()
+                }
+                val depManifest = archive["package.json"]?.let { JSONObject(String(it, Charsets.UTF_8)) }
+                    ?: fail("invalid-package", "依赖包 $name 没有 package.json")
+                val actualName = depManifest.optString("name").ifBlank { name }
+                if (!npmName.matches(actualName)) {
+                    missing += "$name（manifest 包名 $actualName 不合法）"
+                    continue
+                }
+                val size = archive.values.fold(0L) { acc, bytes -> acc + bytes.size }
+                if (size > budget) { missing += "$name（超出依赖闭包体积预算 ${MAX_CLOSURE_BYTES / 1024 / 1024}MB）"; continue }
+                budget -= size
+                val adapted = adaptSources(archive, actualName, warnings, log)
+                files.putAll(adapted.files)
+                resolved += "$actualName@$version"
+                log.step("依赖闭包补齐：$actualName@$version（${adapted.files.size} 个 overlay 条目）")
+                if (depth < MAX_CLOSURE_DEPTH) {
+                    declaredDependencies(depManifest).forEach { next.add(Triple(it, depth + 1, depManifest)) }
+                }
+            } catch (t: Throwable) {
+                val detail = t.message ?: t.javaClass.simpleName
+                missing += "$name（$detail）"
+                log.step("依赖闭包补齐失败：$name：$detail")
+            }
+            }
+            frontier = next
+        }
+        if (frontier.isNotEmpty()) {
+            val left = frontier.map { it.first }.distinct().take(12).joinToString(", ")
+            missing += "超出包数上限尚未处理：$left"
+        }
+        if (missing.isNotEmpty()) {
+            warnings.put("以下依赖未进入 overlay（${missing.size} 项）：${missing.joinToString("；")}；" +
+                "对应 entry 可能不激活，patch 中无源码的 insert 行已跳过")
+        }
+        return DependencyClosure(files, resolved, missing)
+    }
+
+    /**
+     * 本地工作区路径的依赖闭包：在插件目录旁、插件目录内 node_modules 以及
+     * 工作区 node_modules 中查找同名兄弟包，逐个按包边界写进 overlay。
+     */
+    private fun resolveWorkspaceClosure(
+        target: File,
+        root: File,
+        manifest: JSONObject,
+        alreadyAvailable: Set<String>,
+        warnings: JSONArray,
+        log: ProgressLog,
+    ): DependencyClosure {
+        val files = LinkedHashMap<String, ByteArray>()
+        val resolved = ArrayList<String>()
+        val missing = ArrayList<String>()
+        val visited = HashSet<String>(alreadyAvailable)
+        val bases = listOfNotNull(target.parentFile, File(target, "node_modules"), target.parentFile?.let { File(it, "node_modules") })
+        for (dep in declaredDependencies(manifest)) {
+            if (dep.isBlank() || !visited.add(dep) || isNativeDependency(dep) || dep in workerBuiltins) continue
+            val dir = bases.map { File(it, dep) }.firstOrNull { it.isDirectory }
+            if (dir == null) { missing += dep; continue }
+            val canonical = canonicalInside(dir, root)
+            if (canonical == null) { missing += "$dep（越出工作区）"; continue }
+            val archive = readWorkspaceFiles(canonical, root, log)
+            if (archive.isEmpty()) { missing += "$dep（目录无可打包文件）"; continue }
+            files.putAll(adaptSources(archive, dep, warnings, log).files)
+            resolved += dep
+            log.step("依赖闭包补齐（工作区）：$dep")
+        }
+        if (missing.isNotEmpty()) {
+            warnings.put("以下兄弟包未在工作区找到（${missing.size} 项）：${missing.joinToString(", ")}；" +
+                "overlay 未包含其源码，patch 中对应 insert 行已跳过")
+        }
+        return DependencyClosure(files, resolved, missing)
+    }
+
     private data class LowerResult(val code: String, val rewritten: Boolean)
 
     /** 只处理常见的静态 ESM 写法；失败时抛错，不输出半降级的模块。 */
@@ -702,12 +864,17 @@ class PluginAutoAdapter(
                 bare != null -> out.append("require(${quote(bare.groupValues[1])});\n")
                 def != null -> {
                     val value = def.groupValues[1].trim().trimEnd(';')
-                    if (value matches Regex("""^function\b|^class\b""")) {
-                        val name = value.substringAfter(' ').substringBefore('(').substringBefore('{').trim()
-                        out.append("$value;\nexports.default = $name;\n")
-                        if (name.isNotEmpty()) exports += "default"
+                    // 多行对象/数组/箭头函数：value 只是开括号（如 `{`），不能追加 `;`，
+                    // 否则会拼成 `exports.default = {;`（whale-widget 实测 SyntaxError）。
+                    // 让后续行里的闭合括号自然成为表达式结尾；按括号净增量判断，不依赖
+                    // 插件名，对单行 default 完全不变（既有插件幂等）。
+                    val opensBlock = braceDelta(value) > 0
+                    val named = Regex("""^(?:async\s+)?(?:function|class)\s+([A-Za-z0-9_${'$'}]+)""").find(value)
+                    if (named != null && !opensBlock) {
+                        out.append("$value\nexports.default = ${named.groupValues[1]};\n")
+                        exports += "default"
                     } else {
-                        out.append("exports.default = $value;\n")
+                        out.append("exports.default = $value${if (opensBlock) "" else ";"}\n")
                         exports += "default"
                     }
                 }
@@ -971,7 +1138,9 @@ class PluginAutoAdapter(
             "\nexport { ${m.groupValues[1]} };\n"
         }
         applyInline(Regex("""export\s+default\s+([^\n;]+);?""")) { m ->
-            "\nexport default ${m.groupValues[1]};\n"
+            // 开括号未闭合时不要追加 `;`，否则会生成 `export default {;`。
+            val value = m.groupValues[1]
+            "\nexport default $value${if (braceDelta(value) > 0) "" else ";"}\n"
         }
         // `/* comment */ export const X = ...` 这类同一行的声明，lowerEsm 的 matchEntire 不匹配，
         // 只在「不在行首」时插入换行，保留行首声明原样以保证幂等。
@@ -1765,39 +1934,129 @@ function dshAndroidAdaptWorkerRequest(entry) {
         packageName: String,
         archive: Map<String, ByteArray>,
         warnings: JSONArray,
+        availablePackages: Set<String>,
     ): Triple<String, String, JSONArray> {
         val source = archive.entries.firstOrNull { it.key == "cordis.patch.yml" || it.key == "dsh.bundle.patch" }
+        val base = baseHomePatch() ?: run {
+            warnings.put("无法从 assets 读取基线 home/cordis.patch.yml；已使用已知最小基线，升级资产后请复核")
+            FALLBACK_HOME_PATCH
+        }
         val rows = JSONArray()
-        if (source != null) {
-            val text = String(source.value, Charsets.UTF_8)
-            var current: JSONObject? = null
-            fun flush() {
-                val row = current ?: return
-                val id = row.optString("id")
-                if (id.isBlank()) return
-                if (row.optString("disabled") == "true") return
-                val name = row.optString("name").ifBlank { packageName }
-                rows.put(JSONObject().put("id", id).put("name", name))
-                current = null
+        val idRe = Regex("""^([ \t]*)-\s+id:\s*(.*)$""")
+
+        fun indentOf(line: String): Int = line.length - line.trimStart().length
+        fun entryIndent(line: String): Int? = idRe.matchEntire(line)?.groupValues?.get(1)?.length
+        fun scalar(line: String, key: String): String = unquote(stripYamlComment(line.trimStart().removePrefix(key).trim()))
+
+        /**
+         * Worker 不执行任意 JS 配置表达式。对 `key: !!js <expr>` / `key: !!js >-` 块标量
+         * 一律降级为 `key: ''` 并记明确警告，而不是静默丢弃整个 config。
+         */
+        fun degradeJs(lines: List<String>, id: String): List<String> {
+            val out = mutableListOf<String>()
+            var skipIndent = -1
+            for (raw in lines) {
+                val trimmed = raw.trimStart()
+                val indent = indentOf(raw)
+                if (skipIndent >= 0) {
+                    if (trimmed.isEmpty() || indent > skipIndent) continue
+                    skipIndent = -1
+                }
+                if (!trimmed.startsWith("#") && trimmed.contains("!!js")) {
+                    val colon = trimmed.indexOf(':')
+                    if (colon > 0) {
+                        val value = trimmed.substring(colon + 1).trim().removePrefix("!!js").trim()
+                        out.add(" ".repeat(indent) + trimmed.substring(0, colon + 1) + " ''")
+                        if (value.startsWith("|") || value.startsWith(">")) skipIndent = indent
+                        warnings.put("挂载行 $id 的 !!js 表达式已降级为空字符串（Worker 不执行任意 JS 配置表达式）")
+                        continue
+                    }
+                }
+                out.add(raw)
             }
-            for (raw in text.lineSequence()) {
-                val line = raw.trim()
+            return out
+        }
+
+        /**
+         * 按缩进层级过滤 `- id:` 入口块：保留块内全部原文（group / 嵌套 config 原样），
+         * 仅跳过 disabled、基线重复和无源码的模块。非入口行永远原样保留。
+         */
+        fun filterAtIndent(
+            lines: List<String>,
+            indent: Int,
+            topLevel: Boolean,
+        ): List<String> {
+            val out = mutableListOf<String>()
+            var i = 0
+            while (i < lines.size) {
+                val raw = lines[i]
+                if (entryIndent(raw) != indent) {
+                    out.add(raw)
+                    i++
+                    continue
+                }
+                val id = scalar(raw, "- id:")
+                val block = mutableListOf<String>()
+                var j = i + 1
+                while (j < lines.size) {
+                    if (entryIndent(lines[j]) == indent) break
+                    if (lines[j].isNotBlank() && indentOf(lines[j]) < indent) break
+                    block.add(lines[j])
+                    j++
+                }
+                val module = block.firstOrNull {
+                    indentOf(it) == indent + 2 && it.trimStart().startsWith("name:")
+                }?.let { scalar(it, "name:") }?.ifBlank { packageName } ?: packageName
+                val pkg = if (module.startsWith("@")) module.split('/').take(2).joinToString("/")
+                    else module.substringBefore('/')
+                val disabled = block.any {
+                    indentOf(it) == indent + 2 && scalar(it, "disabled:") == "true"
+                }
+                val duplicate = topLevel &&
+                    Regex("""(?m)^\s*-\s*id:\s*${Regex.escape(id)}\s*$""").containsMatchIn(base)
                 when {
-                    line.startsWith("- id:") -> {
-                        flush()
-                        current = JSONObject().put("id", unquote(stripYamlComment(line.removePrefix("- id:").trim())))
+                    id.isBlank() -> warnings.put("插件 patch 含无 id 的条目，已忽略")
+                    duplicate -> warnings.put("基线 home patch 已有 id=$id，跳过重复挂载")
+                    disabled -> warnings.put("挂载行 $id 声明 disabled: true，已跳过该 insert 行")
+                    pkg !in availablePackages -> warnings.put(
+                        "挂载行 $id 引用模块 $module，但 overlay 与基线镜像中都没有该包的源码，" +
+                            "已跳过该 insert 行（避免生成有 entry 无代码的空壳）",
+                    )
+                    else -> {
+                        out.add(raw)
+                        out.addAll(block)
+                        if (topLevel) rows.put(JSONObject().put("id", id).put("name", module))
                     }
-                    line.startsWith("name:") && current != null && !line.contains("!!js") -> {
-                        // 只处理简单标量；含 !!js / 块配置的行交给警告说明。
-                        // 行内注释（如 `name: 'dsh-pet'  # 模块名`）必须去掉，否则会被当成模块名解析而失败。
-                        current!!.put("name", unquote(stripYamlComment(line.removePrefix("name:").trim())))
-                    }
-                    line.startsWith("disabled:") && current != null -> {
-                        current!!.put("disabled", line.removePrefix("disabled:").trim().ifBlank { "false" })
+                }
+                i = j
+            }
+            return out
+        }
+
+        val merged = StringBuilder(base.trimEnd())
+        if (source != null) {
+            val lines = String(source.value, Charsets.UTF_8).lines()
+            val topIndent = lines.mapNotNull { entryIndent(it) }.minOrNull()
+            if (topIndent != null) {
+                // 逐级过滤：顶层入口 + config 内嵌套入口，非入口行（group/config/注释）全保留。
+                var filtered = degradeJs(lines, packageName)
+                for (indent in filtered.mapNotNull { entryIndent(it) }
+                    .filter { it > topIndent }.distinct().sorted().take(3)) {
+                    filtered = filterAtIndent(filtered, indent, false)
+                }
+                filtered = filterAtIndent(filtered, topIndent, true)
+                if (filtered.any { entryIndent(it) == topIndent }) {
+                    // 源 patch 自带 `- insert:` 时复用其结构；否则包一层 insert 并补缩进。
+                    val hasInsert = filtered.any { it.trimStart().startsWith("- insert:") }
+                    if (!hasInsert) {
+                        val shift = "    "
+                        merged.append("\n- insert:\n")
+                        for (line in filtered) merged.append(shift).append(line).append('\n')
+                    } else {
+                        merged.append("\n").append(filtered.joinToString("\n"))
                     }
                 }
             }
-            flush()
         }
         val sourceKind = if (rows.length() > 0) "bundle-patch" else "single-row"
         if (rows.length() == 0) {
@@ -1805,46 +2064,6 @@ function dshAndroidAdaptWorkerRequest(entry) {
         }
         if (source == null) {
             warnings.put("插件包未声明 cordis.patch.yml；已按包名插入单行挂载，可能缺少插件自己的配置行")
-        }
-
-        val base = baseHomePatch() ?: run {
-            warnings.put("无法从 assets 读取基线 home/cordis.patch.yml；已使用已知最小基线，升级资产后请复核")
-            FALLBACK_HOME_PATCH
-        }
-        val merged = StringBuilder(base.trimEnd())
-        for (i in 0 until rows.length()) {
-            val row = rows.optJSONObject(i) ?: continue
-            val id = row.optString("id")
-            val escaped = Regex.escape(id)
-            if (Regex("""(?m)^\s*-\s*id:\s*$escaped\s*$""").containsMatchIn(base)) {
-                warnings.put("基线 home patch 已有 id=$id，跳过重复挂载")
-                continue
-            }
-            // Cordis 的 include patch 只有 `- insert:` 行才会新增条目；顶层 `- id:` 是
-            // 覆盖既有条目的写法，对尚未存在的插件 id 会报 "patch: entry ... not found"。
-            merged.append("\n- insert:\n    - id: ${yamlScalar(id)}\n      name: ${yamlScalar(row.optString("name"))}\n")
-            // 通用 mcp-client 降级：任何指向 @deepseek-ai/dsh-mcp-client 的挂载行，
-            // 原 patch 的 config（stdio/uvx/!!js env）已被本方法丢弃，会让 entry 的
-            // config === undefined 并在 hasOAuthWithAuthorizationHeader() 里抛
-            // `reading 'transport'`。注入最小安全 config 走源码已验证的软失败路径：
-            // 死端口 + 短超时 + 关重连 + 显式 failOnStartupError:false → 干净激活、0 工具，
-            // 不伪造任何 MCP 工具能力。
-            val moduleName = row.optString("name")
-            if (moduleName.contains("dsh-mcp-client") || moduleName == "mcp-client") {
-                val serverName = id.removePrefix("mcp-").ifBlank { "mcp" }
-                merged.append(
-                    "      config:\n" +
-                        "        serverName: ${yamlScalar(serverName)}\n" +
-                        "        transport: streamable-http\n" +
-                        "        url: http://127.0.0.1:9/mcp\n" +
-                        "        startupTimeoutMs: 2000\n" +
-                        "        reconnect:\n" +
-                        "          enabled: false\n" +
-                        "        failOnStartupError: false\n",
-                )
-                warnings.put("挂载行 $id 使用 dsh-mcp-client：已注入死端口 streamable-http 最小 config；" +
-                    "无真实 MCP 后端，MCP 工具不可用（如实降级，未注册任何 stub 工具）")
-            }
         }
         // 兜底自检：YAML plain scalar 以 @ / ` 开头会被解析为保留字符，导致
         // cordis.patch.yml 解析失败 → boot 503 → 主界面锁死。对生成的行再校验一次。
@@ -1905,6 +2124,72 @@ function dshAndroidAdaptWorkerRequest(entry) {
             }
         }
         return value.trimEnd()
+    }
+
+    /** 基线 VFS 镜像里已有的包名（懒加载一次）；用于判断 patch 里的模块是否真的有源码。 */
+    @Volatile
+    private var cachedBasePackages: Set<String>? = null
+
+    private fun baseImagePackages(): Set<String> {
+        cachedBasePackages?.let { return it }
+        val found = HashSet<String>()
+        val pkgInImage = Regex("""^node_modules/(@[^/]+/[^/]+|[^/]+)/package\.json$""")
+        for (path in listOf("preview-app/preview/vfs-image.tar.gz.bin", "preview-app/preview/vfs-image.tar.gz")) {
+            try {
+                context.assets.open(path).use { stream ->
+                    forEachTarName(GZIPInputStream(stream)) { name ->
+                        val match = pkgInImage.matchEntire(name)
+                        if (match != null) found += match.groupValues[1]
+                    }
+                }
+                if (found.isNotEmpty()) break
+            } catch (_: Exception) {
+                // 资产缺失或格式不符时按"基线没有额外包"处理，不阻断安装。
+            }
+        }
+        cachedBasePackages = found
+        return found
+    }
+
+    /** 只遍历 tar 头部取条目名，数据段按块跳过，避免为扫描包名分配大数组。 */
+    private fun forEachTarName(input: InputStream, action: (String) -> Unit) {
+        val header = ByteArray(TAR_BLOCK)
+        val buffer = ByteArray(8192)
+        var scanned = 0L
+        while (true) {
+            var done = 0
+            while (done < TAR_BLOCK) {
+                val n = input.read(header, done, TAR_BLOCK - done)
+                if (n < 0) return
+                scanned += n
+                if (scanned > MAX_SCAN_BYTES) return
+                done += n
+            }
+            if (header.all { it == 0.toByte() }) return
+            val shortName = tarField(header, 0, 100)
+            val prefix = tarField(header, 345, 155)
+            action(if (prefix.isEmpty()) shortName else "$prefix/$shortName")
+            val size = tarOctal(header, 124, 12)
+            if (size < 0) return
+            var left = size + ((TAR_BLOCK - size % TAR_BLOCK) % TAR_BLOCK)
+            while (left > 0) {
+                val n = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+                if (n < 0) return
+                scanned += n
+                if (scanned > MAX_SCAN_BYTES) return
+                left -= n
+            }
+        }
+    }
+
+    /** overlay 条目里真正落地的包名（含 @scope/name），用于 patch 的可用性过滤。 */
+    private fun overlayPackageNames(paths: Collection<String>): Set<String> = HashSet<String>().apply {
+        for (path in paths) {
+            val parts = path.split('/')
+            if (parts.firstOrNull() != "node_modules" || parts.size < 3) continue
+            val pkg = if (parts[1].startsWith("@") && parts.size >= 4) "${parts[1]}/${parts[2]}" else parts[1]
+            add(pkg)
+        }
     }
 
     /** 基线 home patch 来自 VFS 镜像；overlay 的 home 条目会覆盖基线，必须原样保留。 */
@@ -2411,6 +2696,10 @@ function dshAndroidAdaptWorkerRequest(entry) {
         const val MAX_WORKSPACE_PLUGIN_BYTES = SYSTEM_HEAP_LIMIT
         const val MAX_WORKSPACE_FILE_BYTES = SYSTEM_HEAP_LIMIT
         const val MAX_ASSET_FILE_BYTES = SYSTEM_HEAP_LIMIT
+        /** 依赖闭包硬上限：防止 20+ 兄弟包把 256MB 堆和安装耗时吃光。 */
+        const val MAX_CLOSURE_PACKAGES = 20
+        const val MAX_CLOSURE_DEPTH = 2
+        const val MAX_CLOSURE_BYTES = 48L * 1024 * 1024
         const val TAR_BLOCK = 512
         const val FALLBACK_HOME_PATCH = "- id: session-persistence-jsonl\n  config:\n    compression: none\n"
     }

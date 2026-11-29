@@ -47,9 +47,26 @@ class DeviceShell(private val context: Context) {
     @Volatile
     var fullAccessProvider: (() -> Boolean)? = null
 
+    /**
+     * 宿主审批回调：`pm clear` / `settings put` 登记一次性令牌后调用，返回 true 才会执行。
+     * 未注入时一律不执行（fail-closed）；回调抛异常同样按拒绝处理。
+     */
+    @Volatile
+    var confirmationGate: ((kind: String, description: String, token: String) -> Boolean)? = null
+
     /** pm/am/wm/input/settings/content/dumpsys/getprop/logcat/ps 等的 Android API 兼容层。 */
     private val androidCommands by lazy {
-        AndroidShellCommands(context, fullAccess = { fullAccessProvider?.invoke() == true })
+        AndroidShellCommands(
+            context,
+            fullAccess = { fullAccessProvider?.invoke() == true },
+            confirmationGate = { kind, description, token ->
+                try {
+                    this@DeviceShell.confirmationGate?.invoke(kind, description, token) ?: false
+                } catch (_: Exception) {
+                    false
+                }
+            },
+        )
     }
 
     private val prefs = context.getSharedPreferences("dsh_android", Context.MODE_PRIVATE)

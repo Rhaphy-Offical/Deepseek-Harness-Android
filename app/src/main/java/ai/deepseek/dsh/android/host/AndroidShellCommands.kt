@@ -47,6 +47,11 @@ class AndroidShellCommands(
     private val clearUserData: ((String) -> Pair<Boolean, String>)? = null,
     /** 完全权限时跳过外部 http(s) URL 白名单；javascript: 永不跳过。 */
     private val fullAccess: () -> Boolean = { false },
+    /**
+     * 宿主审批回调：登记一次性令牌后同步询问，只有明确返回 true 才 [confirm] 执行。
+     * 未注入 / 抛异常 / 拒绝一律 fail-closed（令牌作废），本类绝不自行判定用户已同意。
+     */
+    private val confirmationGate: ((kind: String, description: String, token: String) -> Boolean)? = null,
 ) {
 
     /** 与 DeviceShell.Result 对齐的纯文本结果；handled 恒为 true（返回 null 表示未处理）。 */
@@ -105,6 +110,28 @@ class AndroidShellCommands(
         } catch (e: Exception) {
             fail(EXIT_ERROR, "执行失败：${e.message ?: e.javaClass.simpleName}；未确认生效")
         }
+    }
+
+    /**
+     * 令牌登记后立刻走宿主审批。只有宿主明确批准才调用 [confirm] 真正执行；
+     * 未接入门禁、异常或拒绝时令牌作废并返回「未执行」，绝不因为 token 出现就当作成功。
+     */
+    private fun gatePending(
+        token: String,
+        kind: String,
+        description: String,
+        pendingText: String,
+    ): ShellCommandResult {
+        val approved = confirmationGate?.let { gate ->
+            try {
+                gate(kind, description, token)
+            } catch (_: Exception) {
+                false
+            }
+        } ?: false
+        if (approved) return confirm(token, true)
+        pending.remove(token)
+        return ok("$pendingText\n宿主审批未通过或不可用；未执行，令牌已作废（禁止重放）。")
     }
 
     // ---- 命令行解析与结果工具 ----
@@ -277,9 +304,11 @@ class AndroidShellCommands(
             if (success) ok("pm clear $pkg 已执行：$message（请重新检查包状态，勿假定已生效）")
             else fail(EXIT_ERROR, "pm clear $pkg 执行失败：$message")
         }
-        return ok(
-            "status=pendingConfirmation\noperation=pm-clear\npackage=$pkg\ntoken=$token\n" +
-                "未删除任何数据。宿主必须在用户确认后调用 confirm(token, true)；拒绝请调用 confirm(token, false)。",
+        return gatePending(
+            token,
+            "pm-clear",
+            "pm clear $pkg",
+            "status=pendingConfirmation\noperation=pm-clear\npackage=$pkg\ntoken=$token\n未删除任何数据。",
         )
     }
 
@@ -448,7 +477,7 @@ class AndroidShellCommands(
     }
 
     private fun wmWriteDenied(what: String): ShellCommandResult = denied(
-        "wm $what: 修改显示尺寸/密度需要 WRITE_SECURE_SETTINGS 或系统权限，且影响全局显示；本兼容层只提供查询，未执行修改。",
+        "wm $what: 修改显示尺寸/密度需要 WRITE_SECURE_SETTINGS 或系统权限，且影响全局显示；本兼容层只提供查询。adb-wireless 提权通道也不绕过此门禁；未执行修改，显示参数未改变。",
     )
 
     // ---- input ----
@@ -473,10 +502,10 @@ class AndroidShellCommands(
                 }
             }
             "tap" -> unavailable(
-                "input tap: 当前 DshAccessibilityService 只支持按文本点击（clickText），没有坐标级注入；未点击。",
+                "input tap: 无障碍服务只支持按文本点击，没有坐标级注入；adb-wireless 提权也不绕过此门禁。未点击；如需点按请用 device_screen_click（需 accessibility=true）。",
             )
             "swipe" -> unavailable(
-                "input swipe: 当前无障碍服务未开启 canPerformGestures，也没有 gesture 通道；未滑动。",
+                "input swipe: 无障碍服务未开启 canPerformGestures，没有 gesture 通道；adb-wireless 提权也不绕过此门禁。未滑动。",
             )
             "keyevent" -> inputKeyevent(service, args.drop(1))
             else -> fail(EXIT_USAGE, "用法：input text <text> | input tap <x> <y> | input keyevent <code> | input swipe ...")
@@ -545,9 +574,11 @@ class AndroidShellCommands(
                         fail(EXIT_ERROR, "settings put 失败：${e.message ?: e.javaClass.simpleName}；未确认写入")
                     }
                 }
-                ok(
-                    "status=pendingConfirmation\noperation=settings-put\nnamespace=$namespace\nkey=$key\n" +
-                        "token=$token\n未写入任何设置。宿主必须在用户确认后调用 confirm(token, true)；拒绝请调用 confirm(token, false)。",
+                gatePending(
+                    token,
+                    "settings-put",
+                    "settings put $namespace $key <value hidden>",
+                    "status=pendingConfirmation\noperation=settings-put\nnamespace=$namespace\nkey=$key\ntoken=$token\n未写入任何设置。",
                 )
             }
             else -> fail(EXIT_USAGE, "用法：settings get|put system|secure|global <key> [value]")

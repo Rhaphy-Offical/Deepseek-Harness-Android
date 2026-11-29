@@ -41,6 +41,22 @@ class LocalDshHost(private val context: Context) {
     fun localToken(): String = localToken
 
     /**
+     * 审批凭证与 RPC token 分离：只注入页面主世界 fetch 补丁的闭包，
+     * 用于 POST /api/respond。Worker 插件只能拿到 RPC token，无法自签审批。
+     * 与 localToken 使用不同的私有文件，绝不回显给任何 RPC 或窗口全局。
+     */
+    private val approvalToken: String by lazy {
+        val f = java.io.File(context.filesDir, "dsh-approval-token")
+        try {
+            val existing = if (f.isFile) f.readText().trim() else ""
+            if (existing.length >= 32) existing
+            else UUID.randomUUID().toString().also { f.writeText(it) }
+        } catch (e: Exception) {
+            UUID.randomUUID().toString()
+        }
+    }
+
+    /**
      * 采用白名单式默认拒绝：除 PUBLIC_RPCS 中的只读/启动握手方法外，
      * 所有 POST RPC（含 device.* / js.* / workspace.* / settings.* / credentials.* 等）
      * 都必须带本机凭证。旧实现用「高危集合」枚举，每新增一个 RPC 就可能漏掉校验，
@@ -51,15 +67,19 @@ class LocalDshHost(private val context: Context) {
     fun localTokenScript(): String = """
       (function(){
         window.__DSH_LOCAL_TOKEN__ = ${org.json.JSONObject.quote(localToken)};
+        var approvalSecret = ${org.json.JSONObject.quote(approvalToken)};
         var orig = window.fetch ? window.fetch.bind(window) : null;
         if (!orig) return;
         window.fetch = function(input, init){
           try {
-            var u = typeof input === 'string' ? input : (input && input.url) || '';
+            var u = typeof input === 'string' ? input
+              : (input && (input.url || input.href)) ||
+                (input && typeof input.toString === 'function' ? String(input) : '');
             if (u.indexOf('/api/') >= 0) {
               init = init || {};
               var headers = new Headers(init.headers || {});
               headers.set('X-Dsh-Local-Token', window.__DSH_LOCAL_TOKEN__);
+              if (u.indexOf('/api/respond') >= 0) headers.set('X-Dsh-Approval-Token', approvalSecret);
               init.headers = headers;
             }
           } catch (e) {}
@@ -163,6 +183,16 @@ class LocalDshHost(private val context: Context) {
             engine.exposedJsRuntime(),
             NpmProvider(context),
             { DirectoryPicker.selectedPath()?.takeIf { it.isNotBlank() } ?: shell.appHome() },
+            // 与页面桥共用同一审批判定。dev.run/test 在 standard/permissive 下保持
+            // 免弹窗（已验证主路径），install/automate 与 strict 下全部走门禁；
+            // 门禁异常或拿不到会话一律 fail-closed。
+            authorize = { op, args ->
+                try {
+                    engine.authorizeDevRuntime(op, args)
+                } catch (_: Exception) {
+                    false
+                }
+            },
         )
     }
 
@@ -253,6 +283,11 @@ class LocalDshHost(private val context: Context) {
         // 启动即清理历史遗留的重复挂载行，避免 Worker 一启动就 fail-fast。
         pluginPatchGuard.guardFile()
         shell.fullAccessProvider = { approvalPolicy.isFullAccess() }
+        // pm clear / settings put 等破坏性命令的令牌必须由宿主钉到当前工具会话审批；
+        // 无会话（例如插件直连 RPC）一律拒绝，confirm() 才会真正执行已批准的操作。
+        shell.confirmationGate = { kind, description, token ->
+            engine.requestShellConfirmation(kind, description, token)
+        }
         shell.builtinHandler = { line -> dispatchBuiltin(line) }
         // device.shell.exec 走 DeviceTypertBridge；复用同一个 DeviceShell 实例，
         // 否则两套 shell 会各自做 mDNS 发现/握手，后端状态也可能漂移。
@@ -1216,7 +1251,9 @@ class LocalDshHost(private val context: Context) {
                         }
                         method == "POST" && path.startsWith("/api/") -> {
                             // token 校验仍在 respondRpc 内逐请求执行，不因复用连接而跳过。
-                            if (!respondRpc(s, body, headerValue("X-Dsh-Local-Token"), keepAlive = useKeepAlive)) return
+                            // /api/respond 额外校验独立审批凭证（见 respondRpc）。
+                            if (!respondRpc(s, body, headerValue("X-Dsh-Local-Token"),
+                                    headerValue("X-Dsh-Approval-Token"), keepAlive = useKeepAlive)) return
                             reusable = true
                         }
                         method == "GET" && path == "/oauth/callback" -> {
@@ -1608,21 +1645,33 @@ class LocalDshHost(private val context: Context) {
     }
 
     /** 返回 true 表示该响应已按 keep-alive 发出、连接可复用；鉴权失败等一律关闭连接。 */
-    private fun respondRpc(socket: Socket, body: String, tokenHeader: String?, keepAlive: Boolean = false): Boolean {
+    private fun respondRpc(
+        socket: Socket,
+        body: String,
+        tokenHeader: String?,
+        approvalHeader: String?,
+        keepAlive: Boolean = false,
+    ): Boolean {
         var rpcId = ""
         try {
             val req = JSONObject(body)
             rpcId = req.optString("rpcId", "")
             val rpcMethod = req.optString("method", "")
             // client-response 直接驱动审批门禁（respondToClient），不能让攻击者用公开
-            // method 名绕过 token 伪造批准；这类请求一律要求本机凭证。
+            // method 名绕过 token 伪造批准。这里要求「RPC token + 独立审批凭证」双凭证：
+            // approvalToken 只注入页面主世界 fetch 补丁的闭包；Worker 插件拿不到，无法自签。
             val isClientResponse = req.optString("type") == "client-response"
-            if ((isClientResponse || isPrivilegedRpc(rpcMethod)) && tokenHeader != localToken) {
+            val authorized = tokenHeader == localToken &&
+                (!isClientResponse || approvalHeader == approvalToken)
+            if ((isClientResponse || isPrivilegedRpc(rpcMethod)) && !authorized) {
+                val detail = if (isClientResponse && tokenHeader == localToken)
+                    "审批凭证无效：/api/respond 需要页面宿主注入的独立审批凭证"
+                else "本机 RPC 需要合法凭证"
                 val resp = JSONObject().put("type", "server-response")
                     .put("rpcId", rpcId)
                     .put("result", JSONObject().put("ok", false)
                         .put("error", JSONObject().put("code", "UNAUTHORIZED")
-                            .put("message", "本机 RPC 需要合法凭证")))
+                            .put("message", detail)))
                 send(socket, 401, "application/json", resp.toString().toByteArray())
                 return false
             }

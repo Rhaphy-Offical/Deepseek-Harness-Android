@@ -302,6 +302,26 @@ internal class DshHostEngine(private val context: Context) {
     private val settingRevisions = ConcurrentHashMap<String, Int>()
     private val credentialRefs = ConcurrentHashMap<String, Boolean>()
     private val userPresets = ConcurrentHashMap<String, String>()
+
+    /**
+     * 经典 host 的 preset 选择：宿主级默认值 + 会话级覆盖。
+     * 上游 registry 的 id 是 `ptc`，旧 golden/UI 用 `code`，两者统一归一到 `ptc`。
+     * 选择结果会真实进入 buildMessages()/toolSchemas()，而不再只是回显 id。
+     */
+    @Volatile
+    private var selectedAgentPreset: String =
+        canonicalPresetId(prefs.getString("agentPreset.selected", null))
+
+    private fun canonicalPresetId(raw: String?): String = when (val id = raw?.trim()?.lowercase()) {
+        null, "" -> "standard"
+        "code" -> "ptc" // 兼容旧 golden/bundle 的 code id
+        else -> id
+    }
+
+    /** 会话显式 preset 优先，否则用宿主默认值；standard 不追加任何前缀。 */
+    private fun effectivePreset(s: Session?): String =
+        canonicalPresetId(s?.agentPreset ?: selectedAgentPreset)
+
     private val workspaces = LinkedHashMap<String, JSONObject>()
     private val sessionQueues = ConcurrentHashMap<String, JSONArray>()
     private val goals = ConcurrentHashMap<String, JSONObject>()
@@ -371,7 +391,7 @@ internal class DshHostEngine(private val context: Context) {
                     running = false,
                     blank = o.optBoolean("blank", true),
                     cwd = o.optString("cwd").ifBlank { null },
-                    agentPreset = o.optString("agentPreset").ifBlank { null },
+                    agentPreset = o.optString("agentPreset").ifBlank { null }?.let(::canonicalPresetId),
                     title = o.optString("title").ifBlank { null },
                     seq = o.optInt("seq", 0),
                     turn = o.optInt("turn", 0),
@@ -553,7 +573,7 @@ internal class DshHostEngine(private val context: Context) {
             }
 
             "agentPreset.list" -> agentPresetList()
-            "agentPreset.select" -> JSONObject().put("agentPreset", payload.optString("agentPreset", "standard"))
+            "agentPreset.select" -> agentPresetSelect(payload)
             "agentPreset.read" -> agentPresetRead(payload)
             "agentPreset.copy" -> agentPresetCopy(payload)
             "agentPreset.openDocument" -> JSONObject().put("opened", false).put("path", workspacePath())
@@ -688,7 +708,8 @@ internal class DshHostEngine(private val context: Context) {
             id = id,
             updatedAt = System.currentTimeMillis(),
             cwd = (payload.opt("cwd") as? String)?.ifBlank { null },
-            agentPreset = (payload.opt("agentPreset") as? String)?.ifBlank { null },
+            agentPreset = canonicalPresetId((payload.opt("agentPreset") as? String)?.ifBlank { null }
+                ?: selectedAgentPreset),
         )
         sessions[id] = s
         activeSessionId = id
@@ -1162,9 +1183,46 @@ internal class DshHostEngine(private val context: Context) {
         return JSONObject()
     }
 
+    /** 经典 host 实际生效的 preset 口径：standard 完全不追加前缀，保证零行为漂移。 */
+    private class PresetProfile(
+        val persona: String,
+        val toolNote: String,
+        val hiddenTools: Set<String>,
+        val document: String,
+    )
+
+    private fun presetProfile(id: String): PresetProfile = when (id) {
+        "ptc" -> PresetProfile(
+            persona = "You are operating in the PTC (Code Mode) preset. Prefer the on-device run_code tool and the __dsh bridges for multi-step logic; commands execute inside the device sandbox. There is no Node PTC runtime on this device.",
+            toolNote = "Effective tools: the classic-host built-in set, including run_code and the __dsh bridges.",
+            hiddenTools = emptySet(),
+            document = PTC_PRESET_DOCUMENT,
+        )
+        "minimal" -> PresetProfile(
+            persona = "You are operating in the minimal preset. Keep answers short and do only the directly requested work.",
+            toolNote = "Effective tools: file, shell, web and plugin/skill tools. Background job tools (job_list/job_output/job_kill) and subagent are NOT exposed in this preset.",
+            hiddenTools = setOf("subagent", "job_list", "job_output", "job_kill"),
+            document = MINIMAL_PRESET_DOCUMENT,
+        )
+        "cordis" -> PresetProfile(
+            persona = "You are a coding agent powered by the on-device model. You help the user customize DeepSeek Harness itself: inspect installed plugins and skills, edit workspace files and describe preset/plugin drafts. Full bundle-patch authoring lives in the WebView preview host, not in this classic host.",
+            toolNote = "Effective tools: the classic-host built-in set plus plugin/skill inspection tools (plugin_inventory, plugin_toggle, skill_list, skill_read, skill, plugin_manager, plugin_market, cordis_inspect).",
+            hiddenTools = emptySet(),
+            document = CORDIS_PRESET_DOCUMENT,
+        )
+        else -> PresetProfile("", "", emptySet(), STANDARD_PRESET_DOCUMENT)
+    }
+
     private fun agentPresetList(): JSONObject {
         val base = JSONObject((goldenValue("agentPreset.list") as JSONObject).toString())
         val arr = base.optJSONArray("presets") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i) ?: continue
+            // id 对齐上游 registry：code -> ptc；code 只保留为 select/read 的兼容别名。
+            if (p.optString("id") == "code") {
+                p.put("id", "ptc").put("aliases", JSONArray().put("code"))
+            }
+        }
         userPresets.keys.forEach { id ->
             arr.put(JSONObject().put("id", id).put("trust", "user").put("isDefault", false)
                 .put("name", id).put("description", "设备内自定义 Agent 预设"))
@@ -1172,25 +1230,40 @@ internal class DshHostEngine(private val context: Context) {
         return base.put("presets", arr).put("authorable", true)
     }
 
+    /** select 写入宿主默认（含偏好持久化）与当前会话；后续每轮都会读取它。 */
+    private fun agentPresetSelect(payload: JSONObject): JSONObject {
+        val requested = payload.optString("agentPreset")
+            .ifBlank { payload.optString("preset") }
+            .ifBlank { payload.optString("id") }
+        val id = canonicalPresetId(requested.ifBlank { "standard" })
+        selectedAgentPreset = id
+        prefs.edit().putString("agentPreset.selected", id).apply()
+        // 有 sessionId（或当前活跃会话）时同步写入会话，让 UI 标签与本轮模型输入一致。
+        val sid = payload.optString("sessionId").ifBlank { activeSessionId }
+        if (!sid.isNullOrBlank()) {
+            synchronized(sessions) {
+                sessions[sid]?.let { s -> s.agentPreset = id; saveState() }
+            }
+        }
+        return JSONObject().put("agentPreset", id).put("applied", true)
+    }
+
     private fun agentPresetRead(payload: JSONObject): JSONObject {
-        val id = payload.optString("agentPreset", "standard")
+        val id = canonicalPresetId(payload.optString("agentPreset", "standard"))
         val custom = userPresets[id]
+        val profile = presetProfile(id)
         return JSONObject()
             .put("agentPreset", id)
             .put("trust", if (custom != null) "user" else "system")
-            .put("content", custom ?: MOBILE_AGENT_PROMPT)
+            .put("content", custom ?: profile.document)
             .put("name", id)
+            .put("description", profile.toolNote)
     }
 
     private fun agentPresetCopy(payload: JSONObject): JSONObject {
-        val from = payload.optString("from", "standard")
+        val from = canonicalPresetId(payload.optString("from", "standard"))
         val id = payload.optString("agentPreset").ifBlank { "user-" + UUID.randomUUID().toString() }
-        val content = userPresets[from]
-            ?: (golden.optJSONObject("agentPreset.list")?.optJSONObject("resp")?.optJSONObject("result")?.optJSONObject("value")?.let { v ->
-                v.optJSONArray("presets")?.let { arr ->
-                    (0 until arr.length()).map { arr.optJSONObject(it) }.firstOrNull { it?.optString("id") == from }?.optString("content")
-                }
-            } ?: MOBILE_AGENT_PROMPT)
+        val content = userPresets[from] ?: presetProfile(from).document
         userPresets[id] = content
         return JSONObject().put("agentPreset", id)
     }
@@ -1426,7 +1499,7 @@ internal class DshHostEngine(private val context: Context) {
         while (step < MAX_AGENT_STEPS && isRunning(s)) {
             maybeCompact(s, turn)
             appendEvent(s, "step/start", JSONObject().put("turn", turn).put("step", step))
-            val reply = callLlm(s, toolSchemas())
+            val reply = callLlm(s, toolSchemas(effectivePreset(s)))
             val content = JSONArray().put(JSONObject().put("type", "text").put("text", reply.text))
             reply.toolCalls.forEach { tc ->
                 content.put(JSONObject()
@@ -1630,7 +1703,7 @@ internal class DshHostEngine(private val context: Context) {
             .put("type", "object")
             .put("properties", JSONObject().put("plan", strProp("Markdown plan")))
             .put("required", JSONArray().put("plan"))))
-        .put(functionTool("computer_use", "Android screen control via the accessibility service (NO shell equivalent). Reads the view hierarchy across ALL accessible windows (including other apps), and can click by text or by physical pixel coordinates. ALWAYS run `dshctl perm status` first; if accessibility=false, run `dshctl perm request accessibility` and tell the user to enable it in system settings. Actions: describe (list clickable/editable nodes with bounds, window id and package), click (text=label), input (text=content, needs input focus), tap_xy (x,y in physical pixels), swipe_xy (x1,y1,x2,y2,duration in ms), home, back. Returns a structured result; do not assume success.", JSONObject()
+        .put(functionTool("computer_use", "Android screen control via the accessibility service (NO shell equivalent). CURRENTLY UNAVAILABLE when the system accessibility master switch is off: dshctl perm status then reports accessibility=false even if the service is installed. In that case direct the user to 设置 → 辅助功能/无障碍 → 已下载的服务 → DSH → 打开, then re-check; do not claim the screen was read or clicked. Reads the view hierarchy across ALL accessible windows (including other apps), and can click by text or by physical pixel coordinates. ALWAYS run `dshctl perm status` first. Actions: describe (list clickable/editable nodes with bounds, window id and package), click (text=label), input (text=content, needs input focus), tap_xy (x,y in physical pixels), swipe_xy (x1,y1,x2,y2,duration in ms), home, back. Returns a structured result; do not assume success.", JSONObject()
             .put("type", "object")
             .put("properties", JSONObject()
                 .put("action", strProp("describe|click|input|tap_xy|swipe_xy|home|back"))
@@ -1656,23 +1729,23 @@ internal class DshHostEngine(private val context: Context) {
             .put("type", "object")
             .put("properties", JSONObject().put("job_id", strProp("Job id")))
             .put("required", JSONArray().put("job_id"))))
-        .put(functionTool("terminal_open", "Start a long-running command in the background.", JSONObject()
+        .put(functionTool("terminal_open", "Open a persistent shell session on the device (non-interactive /system/bin/sh, NOT a PTY). cwd and shell variables are kept between terminal_send calls. Returns a session id. The optional command runs as the first command in the session. No interactive stdin and no signals.", JSONObject()
             .put("type", "object")
             .put("properties", JSONObject()
-                .put("command", strProp("Command to run"))
-                .put("label", strProp("Short label")))
-            .put("required", JSONArray().put("command"))))
-        .put(functionTool("terminal_send", "Send a command to an INTERACTIVE shell session opened by terminal_open. The shell keeps cwd and variables between calls; returns that command's output. This is the equivalent of a desktop PowerShell/bash command line.", JSONObject()
+                .put("command", strProp("Optional first command to run in the session"))
+                .put("label", strProp("Short label / session id")))
+            .put("required", JSONArray())))
+        .put(functionTool("terminal_send", "Send one command line to a persistent shell session opened by terminal_open. cwd and shell variables persist between calls; returns that command's output. There is NO interactive stdin: programs waiting on stdin (readline, vi, top interactive mode) will time out. Use bash for a single one-shot command.", JSONObject()
             .put("type", "object")
             .put("properties", JSONObject()
                 .put("session_id", strProp("Session id returned by terminal_open"))
                 .put("command", strProp("Command line to execute")))
             .put("required", JSONArray().put("session_id").put("command"))))
-        .put(functionTool("terminal_close", "Close an interactive shell session (or a background job).", JSONObject()
+        .put(functionTool("terminal_close", "Close a persistent shell session (or a legacy background job).", JSONObject()
             .put("type", "object")
             .put("properties", JSONObject().put("session_id", strProp("Session id")))
             .put("required", JSONArray().put("session_id"))))
-        .put(functionTool("terminal_list", "List interactive shell sessions.", JSONObject()
+        .put(functionTool("terminal_list", "List persistent shell sessions as {id, running}.", JSONObject()
             .put("type", "object").put("properties", JSONObject())
             .put("required", JSONArray())))
         .put(functionTool("dshctl", "Android device permission command line. Run 'dshctl help' to list commands. Use 'dshctl perm status' to inspect, 'dshctl perm request <key>' to ask the user, 'dshctl wireless pair <6-digit code>' to authorize the app's adb key, 'dshctl admin activate' for device admin. Always re-check with status after a request; permissions cannot be granted silently by code.", JSONObject()
@@ -1687,11 +1760,11 @@ internal class DshHostEngine(private val context: Context) {
                 .put("action", strProp("status|request"))
                 .put("key", strProp("Permission key for request")))
             .put("required", JSONArray().put("action"))))
-        .put(functionTool("device_camera", "Camera capability on the device. status reports the CAMERA runtime permission; capture opens the system camera and the USER takes the photo — the result gives the saved workspace path only after a real capture. Requires the camera permission; never claim a photo was taken before the path appears.", JSONObject()
+        .put(functionTool("device_camera", "Camera capability on the device. status reports the CAMERA runtime permission; capture silently grabs one JPEG frame via Camera2 into the workspace — NO system camera UI and NO user shutter press. Requires the camera permission; never claim a photo was captured before the saved workspace path appears.", JSONObject()
             .put("type", "object")
             .put("properties", JSONObject().put("action", strProp("status|capture")))
             .put("required", JSONArray().put("action"))))
-        .put(functionTool("device_screen", "Accessibility-based screen control on the device. Reads the view hierarchy and clicks/types by text (NOT coordinates); there is no shell equivalent. Requires accessibility=true — check with device_capability(status) or dshctl perm status first. Actions: describe, click(text), input(text), home, back.", JSONObject()
+        .put(functionTool("device_screen", "Accessibility-based screen control on the device. Reads the view hierarchy and clicks/types by text (NOT coordinates); there is no shell equivalent. CURRENTLY UNAVAILABLE when accessibility=false (the system master switch is off, not necessarily an uninstalled service): check with device_capability(status) or dshctl perm status, then guide the user to 设置 → 辅助功能/无障碍 → 已下载的服务 → DSH → 打开. Actions: describe, click(text), input(text), home, back.", JSONObject()
             .put("type", "object")
             .put("properties", JSONObject()
                 .put("action", strProp("describe|click|input|home|back"))
@@ -1734,12 +1807,20 @@ internal class DshHostEngine(private val context: Context) {
         .put(goalScheduleTools.schemas())
     }
 
-    private fun toolSchemas(): JSONArray {
+    private fun toolSchemas(presetId: String): JSONArray {
         val out = JSONArray()
-        for (i in 0 until staticToolSchemas.length()) out.put(staticToolSchemas.opt(i))
+        val hidden = presetProfile(presetId).hiddenTools
+        fun appendVisible(arr: JSONArray) {
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                val name = (item as? JSONObject)?.optJSONObject("function")?.optString("name")
+                if (!name.isNullOrBlank() && name in hidden) continue
+                out.put(item)
+            }
+        }
+        appendVisible(staticToolSchemas)
         // 每步实时读取 MCP 工具表：MCP agent 要求配置/刷新后立即生效。
-        val live = mcpBridge.schemas()
-        for (i in 0 until live.length()) out.put(live.opt(i))
+        appendVisible(mcpBridge.schemas())
         return out
     }
 
@@ -1769,6 +1850,59 @@ internal class DshHostEngine(private val context: Context) {
         )
     }
 
+    /**
+     * 页面桥与预览 dev 运行时共用的审批判定。拿不到会话时 fail-closed。
+     * 保持单一实现，避免两处口径漂移（见 [authorizeDevRuntime]）。
+     */
+    private val jsBridgeAuthorize: (String, JSONObject) -> Boolean = { op, args ->
+        val sensitive = op in setOf(
+            "js.shell.run", "js.shell.background", "js.shell.runMany",
+            "js.fs.write", "js.fs.writeMany", "js.dshctl",
+        )
+        val verdict = approvalPolicy.decision(if (sensitive) "bash" else op, args)
+        if (!verdict.ask && verdict.reason != null) false // 非法升级，拒绝
+        else if (!verdict.ask) {
+            // 即使 preset 放行，脚本 dshctl 的高危子命令仍必须单独确认。
+            if (op == "js.dshctl" && isHighRiskDshctl(args.optString("command"))) {
+                requestJsConfirmation("js.dshctl", args, "脚本 dshctl 高危子命令：" + args.optString("command"))
+            } else true
+        } else {
+            val sid = toolSessionId.get()?.ifBlank { null } ?: currentAgentSessionId.ifBlank { null }
+            val session = sid?.let { synchronized(sessions) { sessions[it] } }
+            if (session == null) false
+            else requestApproval(session,
+                ToolCall("js-" + op, op, args.toString()),
+                verdict.reason ?: "允许此脚本操作？")
+        }
+    }
+
+    /** 供 LocalDshHost 的 DevRuntime 复用页面桥的审批口径。 */
+    fun authorizeJsBridge(op: String, args: JSONObject): Boolean = jsBridgeAuthorize(op, args)
+
+    /**
+     * 预览 Worker 的 dev.* 门禁：list/status 只读；run/test 是已验证主路径，
+     * standard/permissive 下不额外弹窗，strict 下按敏感脚本审批；
+     * install/automate 始终按 shell 敏感动作审批。无会话时 fail-closed。
+     */
+    fun authorizeDevRuntime(op: String, args: JSONObject): Boolean {
+        if (op == "dev.status" || op == "dev.list") return true
+        val sensitive = op == "dev.install" || op == "dev.automate" ||
+            (approvalPolicy.preset() == "strict" && (op == "dev.run" || op == "dev.test"))
+        if (!sensitive) return true
+        return authorizeJsBridge("js.shell.run", JSONObject(args.toString()).put("_devOp", op))
+    }
+
+    /** AndroidShellCommands 待确认操作的宿主审批口：钉在当前工具会话上，无会话一律拒绝。 */
+    fun requestShellConfirmation(kind: String, description: String, token: String): Boolean {
+        val sid = toolSessionId.get()?.ifBlank { null } ?: currentAgentSessionId.ifBlank { null }
+        val session = sid?.let { synchronized(sessions) { sessions[it] } } ?: return false
+        return requestApproval(
+            session,
+            ToolCall("shell-confirm-$kind", kind, JSONObject().put("token", token).toString()),
+            "允许执行：$description？",
+        )
+    }
+
     private val jsBridge by lazy {
         JsBridgeHandlers(
             host = jsShellHost,
@@ -1786,28 +1920,8 @@ internal class DshHostEngine(private val context: Context) {
             // 与 job_* 工具共享同一后台任务注册表，避免脚本看到假任务。
             jobs = jobs,
             fullAccess = { approvalPolicy.isFullAccess() },
-            // 每个敏感子调用过一次审批门禁；拿不到会话时 fail-closed。
-            authorize = { op, args ->
-                val sensitive = op in setOf(
-                    "js.shell.run", "js.shell.background", "js.shell.runMany",
-                    "js.fs.write", "js.fs.writeMany", "js.dshctl",
-                )
-                val verdict = approvalPolicy.decision(if (sensitive) "bash" else op, args)
-                if (!verdict.ask && verdict.reason != null) false // 非法升级，拒绝
-                else if (!verdict.ask) {
-                    // 即使 preset 放行，脚本 dshctl 的高危子命令仍必须单独确认。
-                    if (op == "js.dshctl" && isHighRiskDshctl(args.optString("command"))) {
-                        requestJsConfirmation("js.dshctl", args, "脚本 dshctl 高危子命令：" + args.optString("command"))
-                    } else true
-                } else {
-                    val sid = toolSessionId.get()?.ifBlank { null } ?: currentAgentSessionId.ifBlank { null }
-                    val session = sid?.let { synchronized(sessions) { sessions[it] } }
-                    if (session == null) false
-                    else requestApproval(session,
-                        ToolCall("js-" + op, op, args.toString()),
-                        verdict.reason ?: "允许此脚本操作？")
-                }
-            },
+            // 与预览 dev 运行时共用同一审批判定（见 jsBridgeAuthorize）。
+            authorize = jsBridgeAuthorize,
         )
     }
     /** JS 桥在 permissive 预设下对 dshctl 高危子命令的独立确认；无会话则拒绝。 */
@@ -2140,17 +2254,28 @@ internal class DshHostEngine(private val context: Context) {
                     val ok = jobs.kill(args.optString("job_id"))
                     ToolOutcome(if (ok) "已终止任务" else "任务不存在或无法终止", !ok)
                 }
-                "terminal_open" -> guarded(s, tc, args, "允许启动后台命令？", policyToolName = "bash") {
-                    ToolOutcome("任务已启动：${jobs.start(args.optString("command"), null, args.optString("label"))}")
+                "terminal_open" -> guarded(s, tc, args, "允许打开持久 shell 会话？", policyToolName = "bash") {
+                    val id = persistentShell.open(args.optString("label"))
+                    val first = args.optString("command")
+                    val output = if (first.isBlank()) "" else persistentShell.send(id, first)
+                    ToolOutcome(buildString {
+                        append("已打开持久 shell 会话：$id（cwd/变量在 send 之间保留；无交互式 stdin，不支持信号）")
+                        if (output.isNotBlank()) append("\n首条命令输出：\n").append(output)
+                    })
                 }
-                "terminal_send" -> guarded(s, tc, args, "允许向交互式 shell 发送命令？", policyToolName = "bash") {
-                    ToolOutcome("后台任务不提供交互式 stdin，请使用新命令或 job_output 查看结果")
+                "terminal_send" -> guarded(s, tc, args, "允许向持久 shell 发送命令？", policyToolName = "bash") {
+                    val id = args.optString("session_id").ifBlank { args.optString("job_id") }
+                    ToolOutcome(persistentShell.send(id, args.optString("command")))
                 }
                 "terminal_close" -> {
-                    val jobId = args.optString("session_id").ifBlank { args.optString("job_id") }
-                    val ok = jobs.kill(jobId)
-                    ToolOutcome(if (ok) "已关闭任务" else "任务不存在", !ok)
+                    val id = args.optString("session_id").ifBlank { args.optString("job_id") }
+                    val closedShell = persistentShell.close(id)
+                    // 兼容旧调用：label 指向后台任务时仍可关闭。
+                    val killedJob = if (closedShell) false else jobs.kill(id)
+                    val ok = closedShell || killedJob
+                    ToolOutcome(if (ok) "已关闭会话/任务 $id" else "会话或任务不存在：$id", !ok)
                 }
+                "terminal_list" -> ToolOutcome(persistentShell.list().toString())
                 // dshctl 工具本体与 bash 直通走同一门禁。
                 "dshctl" -> dshctlOutcome(s, tc, args, args.optString("command"))
                 // 权威审批口径：让模型能自证，而不是从 Worker 的 never 文案反推全局策略。
@@ -2612,6 +2737,12 @@ internal class DshHostEngine(private val context: Context) {
     private fun buildMessages(s: Session): JSONArray {
         val messages = JSONArray()
         val system = StringBuilder(MOBILE_AGENT_PROMPT)
+        // 选中的 preset 真实影响模型输入：standard 的 persona 为空，行为逐字不变。
+        val profile = presetProfile(effectivePreset(s))
+        if (profile.persona.isNotBlank()) {
+            system.append("\n\n== AGENT PRESET ==\n").append(profile.persona)
+                .append('\n').append(profile.toolNote)
+        }
         if (!s.summary.isNullOrBlank()) system.append("\n\n<compaction_summary>\n").append(s.summary).append("\n</compaction_summary>")
         val catalog = skills()
         if (catalog.isNotEmpty()) {
@@ -2822,5 +2953,86 @@ internal class DshHostEngine(private val context: Context) {
 
         /** 移动端 agent 口径：去掉桌面工具语义，提示用户在 Android 设备上运行。 */
         const val MOBILE_AGENT_PROMPT = AgentGuidance.SYSTEM_PROMPT
+
+        // agentPreset.read 返回的是经典 host 的真实生效配置，不是上游 bundle 原文的副本。
+        private const val STANDARD_PRESET_DOCUMENT = """# Classic host effective agent preset configuration
+id: standard
+name: 标准模式
+trust: system
+source: DshHostEngine.kt (on-device classic host)
+persona_prefix: ""                 # 无覆盖：system prompt 原样使用 MOBILE_AGENT_PROMPT
+tools:
+  set: classic-host built-in + workspace + plugin/skill + MCP
+  hidden: []
+runtime:
+  system_prompt: MOBILE_AGENT_PROMPT
+  shell: bash (one-shot) + terminal_* persistent non-interactive shell
+  storage: per-session preset + host default (dsh_android preferences)
+note: |-
+  This describes the effective configuration of the classic Kotlin host.
+  It is not a verbatim copy of the upstream dsh-web-app presets/standard.patch.yml.
+"""
+
+        private const val PTC_PRESET_DOCUMENT = """# Classic host effective agent preset configuration
+id: ptc
+name: PTC 模式
+aliases: [code]                    # 旧 golden/UI id，select/read 仍接受
+trust: system
+source: DshHostEngine.kt (on-device classic host)
+persona_prefix: |-
+  You are operating in the PTC (Code Mode) preset. Prefer the on-device
+  run_code tool and the __dsh bridges for multi-step logic; commands execute
+  inside the device sandbox. There is no Node PTC runtime on this device.
+tools:
+  emphasis: [run_code, __dsh.web, __dsh.shell, __dsh.fs]
+  hidden: []
+runtime:
+  system_prompt: MOBILE_AGENT_PROMPT + persona_prefix
+  code_execution: native JS runtime only (no Node PTC process on device)
+note: |-
+  PTC id is aligned with the upstream registry; the legacy id "code" remains
+  a compatibility alias in select/read.
+"""
+
+        private const val MINIMAL_PRESET_DOCUMENT = """# Classic host effective agent preset configuration
+id: minimal
+name: 极简模式
+trust: system
+source: DshHostEngine.kt (on-device classic host)
+persona_prefix: |-
+  You are operating in the minimal preset. Keep answers short and do only
+  the directly requested work.
+tools:
+  hidden: [subagent, job_list, job_output, job_kill]
+runtime:
+  system_prompt: MOBILE_AGENT_PROMPT + persona_prefix
+  tool_filter: hidden tools are removed by toolSchemas() for this preset
+note: |-
+  Upstream minimal does not mount Office/jobs; this classic host applies the
+  equivalent reduction by hiding background-job and subagent tools only.
+"""
+
+        private const val CORDIS_PRESET_DOCUMENT = """# Classic host effective agent preset configuration
+id: cordis
+name: 创造模式
+trust: system
+source: DshHostEngine.kt (on-device classic host)
+persona_prefix: |-
+  You are a coding agent powered by the on-device model. You help the user
+  customize DeepSeek Harness itself: inspect installed plugins and skills,
+  edit workspace files and describe preset/plugin drafts. Full bundle-patch
+  authoring lives in the WebView preview host, not in this classic host.
+tools:
+  emphasis: [plugin_inventory, plugin_toggle, skill_list, skill_read, skill,
+             plugin_manager, plugin_market, cordis_inspect]
+  hidden: []
+runtime:
+  system_prompt: MOBILE_AGENT_PROMPT + persona_prefix
+  preset_authoring: settings UI (agentPreset.copy / remove); no bundle loader here
+note: |-
+  "创造模式" is the Chinese UI name of the cordis preset. This document is a
+  faithful description of what the classic host actually enables, not a copy
+  of the upstream cordis.patch.yml.
+"""
     }
 }

@@ -26,7 +26,10 @@ object ModelPickerStyleScript {
     'color:inherit!important;' +
     'border:1px solid rgba(127,127,127,0.22)!important;' +
     'border-radius:8px!important;' +
-    'padding:2px 8px!important;margin-left:6px!important;' +
+    // 触摸命中区：把 28px 高的胶囊补到 40px。用 border-box 保证 padding 不额外撑高；
+    // fit-content / 贴文字宽度保持不变，fixMenus() 每次从 trigger rect 现算菜单位置，
+    // 因此增高不会让菜单错位（P2 已验证的右对齐 + 8px 间距逻辑不动）。
+    'padding:6px 8px!important;min-height:40px!important;box-sizing:border-box!important;margin-left:6px!important;' +
     'width:fit-content!important;min-width:0!important;max-width:none!important;' +
     'white-space:nowrap!important;flex:0 0 auto!important;}' +
     '[class*="XgL0oq_root"]{width:fit-content!important;min-width:0!important;}';
