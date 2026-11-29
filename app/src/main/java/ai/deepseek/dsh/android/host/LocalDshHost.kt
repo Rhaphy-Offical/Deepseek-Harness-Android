@@ -1798,6 +1798,29 @@ class LocalDshHost(private val context: Context) {
                 } else pluginReload()
                 return respondOk(socket, rpcId, value, keepAlive)
             }
+            // Git spec 的插件安装：桌面 plugin-manager 在设备上依赖 pnpm/git（execa stub 不可用）。
+            // 只拦截 Git 形式，npm spec 仍走既有链路；结果形状映射成插件页的 inspect/ChangeResult。
+            if (rpcMethod == "pluginManager/inspect" || rpcMethod == "pluginManager/installBundle") {
+                val args = payload.optJSONObject("args") ?: payload
+                val spec = args.optString("spec").ifBlank { args.optString("packageName") }
+                val inspection = pluginAdapter.gitInspection(spec)
+                if (inspection != null) {
+                    val value = if (rpcMethod == "pluginManager/inspect") {
+                        val meta = inspection.optJSONObject("plugin") ?: JSONObject()
+                        JSONObject()
+                            .put("status", "accepted")
+                            .put("kind", "git")
+                            .put("name", meta.optString("name"))
+                            .put("version", meta.optString("version"))
+                            .put("bundle", JSONObject.NULL)
+                            .put("registry", JSONObject.NULL)
+                            .put("host", inspection.optJSONObject("adaptation")?.optString("host").orEmpty())
+                    } else {
+                        pluginAdapter.asGitChangeResult(pluginAdapter.install(spec, args))
+                    }
+                    return respondOk(socket, rpcId, value, keepAlive)
+                }
+            }
             if (deviceTypert.supports(rpcMethod)) {
                 val args = payload.optJSONObject("args") ?: payload
                 val value = deviceTypert.handle(rpcMethod, args)

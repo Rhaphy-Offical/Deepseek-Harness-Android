@@ -22,8 +22,9 @@ import java.util.zip.GZIPOutputStream
  * DSH 桌面端的「添加插件」走 `pluginManager/inspect` + `pluginManager/installBundle`
  * （见 `packages/boot/plugin-manager/lib/typert.remote-client.d.ts`），其实现依赖 pnpm、
  * profile 目录和 Node 进程，Android 设备上不可用。这里把同一入口收口到本项目：
- * 从 npm registry 读取包元数据与 tarball，做设备适配检查，产出 webworker-runtime 能
- * 直接装载的 gzip/ustar overlay（条目位于 `node_modules/<包名>/` 与 `home/`）。
+ * 从 npm registry 读取包元数据与 tarball；公开 Git 仓库则把 `git+https` spec 映射为
+ * GitHub / GitLab 的 HTTP 归档地址，无需 git 二进制。两条路径共用同一套设备适配检查，
+ * 产出 webworker-runtime 能直接装载的 gzip/ustar overlay（条目位于 `node_modules/<包名>/` 与 `home/`）。
  *
  * 产物通过 `PluginOverlayStore` 的磁盘注册表暴露给 `/api/plugin-overlays`；
  * `preview.ts` 在 Worker 启动前把这些 URL 交给 `connectWorkerHost`，因此新装的插件
@@ -92,6 +93,128 @@ class PluginAutoAdapter(
 
     private data class Spec(val name: String, val version: String?)
 
+    /**
+     * 公开 Git 仓库的安装地址。设备上没有 git 二进制，只有 HTTP：因此只接受能映射成
+     * 归档下载 URL 的 https 仓库，ref 为 fragment 里 pin 的 commit（或默认分支 HEAD）。
+     */
+    private data class GitSource(
+        val host: String,
+        val owner: String,
+        val repo: String,
+        val ref: String,
+        val directory: String?,
+        val tarball: String,
+    )
+
+    private val gitHttpsSpec = Regex(
+        """^(?:git\+)?https://([^/]+)/(.+?)(?:\.git)?/?(?:#(.*))?$""", RegexOption.IGNORE_CASE,
+    )
+    private val gitSshSpec = Regex(
+        """^(?:git\+ssh://)?git@([^/:]+)[:/](.+?)(?:\.git)?/?(?:#(.*))?$""", RegexOption.IGNORE_CASE,
+    )
+    private val gitShortSpec = Regex(
+        """^(?:github|gitlab):([^/]+)/(.+?)(?:\.git)?/?(?:#(.*))?$""", RegexOption.IGNORE_CASE,
+    )
+    /** fragment 里的 ref：精确 SHA 或简单分支/标签名；`path:` 指向仓库内的子目录。 */
+    private val gitRef = Regex("""^[0-9A-Za-z][0-9A-Za-z._-]*$""")
+
+    /**
+     * 把市场的 `git+https://host/owner/repo.git#<commit>[&path:/dir]` 解析为 HTTP 归档地址。
+     * 支持 GitHub、GitLab.com 及 host shorthand / scp 形式；其它主机明确拒绝，不猜归档 URL。
+     * @param raw - 未经修改的 install spec。
+     * @returns 解析结果，或 null 表示这不是 Git spec。
+     */
+    private fun parseGitSpec(raw: String): GitSource? {
+        val spec = raw.trim()
+        val matched = gitHttpsSpec.matchEntire(spec)
+            ?: gitSshSpec.matchEntire(spec)
+            ?: gitShortSpec.matchEntire(spec)
+            ?: return null
+        val host = matched.groupValues[1].lowercase(Locale.ROOT).let {
+            if (it == "github.com" || it == "gitlab.com") it
+            else if (spec.startsWith("github:", true)) "github.com"
+            else if (spec.startsWith("gitlab:", true)) "gitlab.com"
+            else fail("unsupported-host", "设备端只支持 github.com / gitlab.com 的公开 Git 仓库：$spec")
+        }
+        val shorthand = spec.startsWith("github:", true) || spec.startsWith("gitlab:", true)
+        val pathPart = if (shorthand) "${matched.groupValues[1]}/${matched.groupValues[2]}" else matched.groupValues[2]
+        val parts = pathPart.trim('/').split('/')
+        val repo = parts.lastOrNull()?.removeSuffix(".git").orEmpty()
+        val owner = parts.dropLast(1).joinToString("/")
+        if (owner.isBlank() || repo.isBlank()) {
+            fail("invalid-spec", "Git 仓库地址需要 owner/repo：$spec")
+        }
+        val parameters = matched.groupValues[3].split('&').filter { it.isNotBlank() }
+        val directory = parameters.firstOrNull { it.startsWith("path:") }
+            ?.removePrefix("path:")?.trim('/')?.takeIf { it.isNotBlank() }
+        val ref = parameters.firstOrNull { !it.startsWith("path:") }?.trim().orEmpty()
+            .ifBlank { "HEAD" }
+        if (!gitRef.matches(ref)) {
+            fail("invalid-spec", "Git 引用只允许 commit 或简单分支/标签名：$ref")
+        }
+        val archive = when (host) {
+            "github.com" -> "https://codeload.github.com/$owner/$repo/tar.gz/$ref"
+            "gitlab.com" -> "https://gitlab.com/$owner/$repo/-/archive/$ref/$repo-$ref.tar.gz"
+            else -> fail("unsupported-host", "没有该 Git 主机的归档下载规则：$host")
+        }
+        return GitSource(host, owner, repo, ref, directory, archive)
+    }
+
+    /**
+     * 设备端 inspect：Git spec 的归档地址与版本可静态推导，不下载、不落盘。
+     * @returns 与 [check] 同形的结果，或 null 表示 spec 不是 Git 形式。
+     */
+    fun gitInspection(spec: String): JSONObject? {
+        val git = parseGitSpec(spec) ?: return null
+        val plugin = JSONObject()
+            .put("spec", spec.trim())
+            .put("name", git.repo)
+            .put("version", git.ref)
+            .put("tarball", git.tarball)
+        return ok(
+            plugin,
+            JSONObject().put("dryRun", true).put("host", git.host).put("archive", git.tarball),
+            "公开 Git 仓库可走 HTTP 归档安装；未下载、未落盘",
+        )
+    }
+
+    /** 把适配器的安装结果映射成插件页期望的 ChangeResult（设备侧 overlay 需重载后激活）。 */
+    fun asGitChangeResult(result: JSONObject): JSONObject {
+        val plugin = result.optJSONObject("plugin") ?: JSONObject()
+        val name = plugin.optString("name")
+        val version = plugin.optString("version")
+        val error = result.optJSONObject("error")
+        if (!result.optBoolean("ok") || error != null) {
+            return JSONObject()
+                .put("changed", false)
+                .put("application", "failed")
+                .put("stage", "install")
+                .put("target", name)
+                .put("error", JSONObject()
+                    .put("code", "operation-error")
+                    .put("diagnostic", error?.optString("message").orEmpty().ifBlank { result.optString("message") }))
+        }
+        val adaptation = result.optJSONObject("adaptation") ?: JSONObject()
+        val warnings = ArrayList<String>()
+        adaptation.optJSONArray("warnings")?.let { array ->
+            for (i in 0 until array.length()) warnings += array.optString(i)
+        }
+        return JSONObject()
+            .put("changed", true)
+            .put("application", "restart-required")
+            .put("restartReason", "host-module")
+            .put("stage", "install")
+            .put("target", name)
+            .put("bundle", name)
+            .put("version", version)
+            .put("warnings", org.json.JSONArray(warnings))
+            .put("packageResult", JSONObject()
+                .put("exitCode", 0)
+                .put("output", result.optString("message"))
+                .put("truncated", false)
+                .put("logPath", result.optString("logPath").ifBlank { "" }))
+    }
+
     private class AdapterException(
         val failureCode: String,
         message: String,
@@ -103,6 +226,21 @@ class PluginAutoAdapter(
      * 返回结果与 [install] 同形，`activated` 为 false。
      */
     fun check(spec: String): JSONObject {
+        val git = try {
+            parseGitSpec(spec)
+        } catch (e: AdapterException) {
+            return failure(e.failureCode, e.message ?: "Git spec 解析失败")
+        }
+        if (git != null) {
+            val log = ProgressLog("check", spec)
+            log.step("收到 Git spec：$spec；归档：${git.tarball}")
+            log.step("不下载、不落盘；安装时走 HTTP 归档适配")
+            return log.finish(gitInspection(spec) ?: failure("invalid-spec", "Git spec 解析失败"))
+        }
+        return checkNpm(spec)
+    }
+
+    private fun checkNpm(spec: String): JSONObject {
         val log = ProgressLog("check", spec)
         log.step("收到检查请求：$spec")
         val result = try {
@@ -147,6 +285,89 @@ class PluginAutoAdapter(
      * 并逐行通过 [onProgress] 投递给安装 UI。
      */
     fun install(spec: String, options: JSONObject = JSONObject()): JSONObject {
+        val git = try {
+            parseGitSpec(spec)
+        } catch (e: AdapterException) {
+            return failure(e.failureCode, e.message ?: "Git spec 解析失败")
+        }
+        if (git != null) return installGit(spec, git, options)
+        return installNpm(spec, options)
+    }
+
+    /**
+     * 公开 Git 仓库的设备安装：下载 codeload / GitLab 归档，沿用 npm 包同一套适配流水线。
+     * 私有仓库、归档 host 不支持、包内声明原生模块或适配失败都按原规则拒绝，不伪造成功。
+     */
+    private fun installGit(spec: String, git: GitSource, options: JSONObject): JSONObject {
+        val log = ProgressLog("install", spec)
+        log.step("收到 Git spec：$spec")
+        val plugin = JSONObject()
+            .put("spec", spec.trim())
+            .put("version", git.ref)
+            .put("gitHost", git.host)
+            .put("gitOwner", git.owner)
+            .put("gitRepo", git.repo)
+            .put("tarball", git.tarball)
+        val result = try {
+            log.step("下载公开仓库归档：${git.tarball}")
+            val temp = downloadToFile(git.tarball, MAX_TARBALL_BYTES)
+            log.step("下载完成：${temp.length()} 字节")
+            val extracted = try {
+                extractTarGzStream(java.io.FileInputStream(temp))
+            } finally {
+                temp.delete()
+            }
+            val rooted = stripArchiveRoot(extracted)
+            val archive = git.directory?.let { dir ->
+                val prefix = "$dir/"
+                LinkedHashMap<String, ByteArray>().apply {
+                    for ((path, bytes) in rooted) if (path.startsWith(prefix)) put(path.removePrefix(prefix), bytes)
+                }
+            } ?: rooted
+            if (archive.isEmpty()) fail("invalid-package", "Git 归档中没有可适配的 package.json / *.js")
+            log.step("解包完成：${archive.size} 个候选文件${git.directory?.let { "（子目录 $it）" } ?: ""}")
+
+            val embedded = archive["package.json"]?.let { JSONObject(String(it, Charsets.UTF_8)) }
+                ?: fail("invalid-package", "Git 仓库缺少 package.json，无法确定挂载包名")
+            val name = embedded.optString("name").ifBlank { git.repo }
+            if (!npmName.matches(name)) fail("invalid-spec", "Git 仓库 package.json 的包名不是合法 npm 包名：$name")
+            plugin.put("name", name)
+            plugin.put("description", embedded.optString("description", ""))
+            val warnings = JSONArray()
+            val problem = checkMetadata(embedded, warnings)
+            if (problem != null) {
+                log.step("元数据适配检查未通过：$problem")
+                fail("unsupported", problem, plugin)
+            }
+            log.step("元数据适配检查通过：原生/Electron 依赖与构建脚本已按通用规则剥离降级")
+            adaptAndRegister(
+                archive, name, git.ref, git.tarball, DEFAULT_REGISTRY, embedded, plugin, warnings, log,
+            )
+        } catch (e: AdapterException) {
+            log.step("安装失败：${e.message}")
+            failure(e.failureCode, e.message ?: "安装失败", if (e.plugin.length() == 0) plugin else e.plugin)
+        } catch (t: Throwable) {
+            val detail = "${t.message ?: t.javaClass.simpleName} @ ${t.stackTrace.firstOrNull()?.toString().orEmpty()}"
+            log.step("安装失败：$detail")
+            failure("error", "安装失败：$detail", plugin)
+        }
+        return log.finish(result)
+    }
+
+    /** GitHub / GitLab 归档多一层 `<repo>-<ref>/`；与 npm 的 `package/` 一样在适配前剥掉。 */
+    private fun stripArchiveRoot(archive: Map<String, ByteArray>): Map<String, ByteArray> {
+        val roots = archive.keys.mapNotNull { path -> path.takeIf { it.contains('/') }?.substringBefore('/') }.toSet()
+        if (roots.size != 1 || roots.single() == "package") return archive
+        val root = roots.single() + "/"
+        val stripped = LinkedHashMap<String, ByteArray>()
+        for ((path, bytes) in archive) {
+            val rest = if (path.startsWith(root)) path.removePrefix(root) else path
+            if (rest.isNotBlank()) stripped[rest] = bytes
+        }
+        return stripped
+    }
+
+    private fun installNpm(spec: String, options: JSONObject = JSONObject()): JSONObject {
         val log = ProgressLog("install", spec)
         log.step("收到包名：$spec")
         val result = try {
@@ -192,72 +413,10 @@ class PluginAutoAdapter(
                 log.step("包内 manifest 适配检查未通过：$embeddedProblem")
                 fail("unsupported", embeddedProblem, plugin)
             }
-            val nativeFile = archive.keys.firstOrNull { it.endsWith(".node") || it.endsWith(".so") || it.endsWith(".dll") }
-            if (nativeFile != null) {
-                log.step("发现原生二进制模块：$nativeFile")
-                fail("unsupported", "插件包含原生二进制模块 $nativeFile，WebView Worker 无法装载", plugin)
-            }
-            val sourceProblem = checkJsSources(archive, warnings)
-            if (sourceProblem != null) {
-                log.step("源码适配检查未通过：$sourceProblem")
-                fail("unsupported", sourceProblem, plugin)
-            }
-            log.step("源码适配检查通过：Electron/未实现内建引用已登记警告，交由通用管线 stub")
-
-            collectCompatWarnings(embeddedManifest ?: manifest, archive, warnings, log)
-
-            // 两条安装路径共用同一编排；不再逐插件打补丁。
-            val adapted = adaptSources(archive, parsed.name, warnings, log)
-            val files = LinkedHashMap(adapted.files)
-            val lowered = adapted.loweredFiles
-            // bundle/父子包插件（如 dsh-mnemon）的兄弟包不在单个 tarball 里，
-            // 从同一 registry 补齐闭包；补不齐的如实记 warning，不生成空壳 insert。
-            val initialAvailable = overlayPackageNames(files.keys) + baseImagePackages()
-            val closure = resolveNpmClosure(
-                embeddedManifest ?: manifest, parsed.name, registry, initialAvailable, warnings, log,
+            adaptAndRegister(
+                archive, parsed.name, version, tarball, registry, embeddedManifest ?: manifest,
+                plugin, warnings, log,
             )
-            files.putAll(closure.files)
-            for (entry in files.keys) {
-                if (entry.toByteArray(Charsets.UTF_8).size > 255) {
-                    fail("path-too-long", "VFS 条目路径超过 ustar 限制：$entry")
-                }
-            }
-            if (!files.containsKey("node_modules/${parsed.name}/package.json")) {
-                fail("invalid-package", "tarball 缺少 package.json，无法按包名挂载")
-            }
-            log.step("overlay 条目准备完成：${files.size} 个文件，降级 ${lowered.length()} 个")
-
-            val available = overlayPackageNames(files.keys) + baseImagePackages()
-            val patchInfo = buildHomePatch(parsed.name, archive, warnings, available)
-            files["home/cordis.patch.yml"] = patchInfo.first.toByteArray(Charsets.UTF_8)
-            log.step("生成 home/cordis.patch.yml：来源=${patchInfo.second}，挂载行=${patchInfo.third}")
-            for (w in 0 until warnings.length()) log.step("警告：${warnings.optString(w)}")
-
-            val id = overlayId(parsed.name, version)
-            val installed = registerOverlayStream(id, parsed.name, tarball, files)
-            log.step("overlay 已注册：id=$id，${installed.length()} 字节，路径=${installed.absolutePath}")
-            log.step("激活结果：待重载页面；请用 window.__DSH_BOOT__.entries 验证，Kotlin 侧不声称已激活")
-
-            val adaptation = JSONObject()
-                .put("overlayId", id)
-                .put("overlayPath", installed.absolutePath)
-                .put("overlayBytes", installed.length())
-                .put("files", files.size)
-                .put("loweredFiles", lowered)
-                .put("rewriteCounts", adapted.rewriteCounts)
-                .put("warnings", warnings)
-                .put("dependencyClosure", JSONObject()
-                    .put("resolved", JSONArray(closure.resolved))
-                    .put("missing", JSONArray(closure.missing)))
-                .put("patchSource", patchInfo.second)
-                .put("patchRows", patchInfo.third)
-                .put("restartRequired", true)
-                .put(
-                    "note",
-                    "overlay 经 /api/plugin-overlays 在 Worker 启动前装载；请重载页面后再用 " +
-                        "window.__DSH_BOOT__.entries 验证。Kotlin 侧不能证明 Cordis 插件已激活。",
-                )
-            ok(plugin, adaptation, "已生成并注册 overlay（id=$id），等待重载页面激活")
         } catch (e: AdapterException) {
             log.step("安装失败：${e.message}")
             failure(e.failureCode, e.message ?: "安装失败", e.plugin)
@@ -267,6 +426,86 @@ class PluginAutoAdapter(
             failure("error", "安装失败：$detail")
         }
         return log.finish(result)
+    }
+
+    /**
+     * npm 包与 Git 仓库共用的适配/注册编排：源码改写、依赖闭包、home patch 与 overlay 落盘。
+     * 任一步失败都抛出 AdapterException，由调用方写成结构化失败结果。
+     */
+    private fun adaptAndRegister(
+        archive: Map<String, ByteArray>,
+        name: String,
+        version: String,
+        tarball: String,
+        registry: String,
+        checkManifest: JSONObject,
+        plugin: JSONObject,
+        warnings: JSONArray,
+        log: ProgressLog,
+    ): JSONObject {
+        val nativeFile = archive.keys.firstOrNull { it.endsWith(".node") || it.endsWith(".so") || it.endsWith(".dll") }
+        if (nativeFile != null) {
+            log.step("发现原生二进制模块：$nativeFile")
+            fail("unsupported", "插件包含原生二进制模块 $nativeFile，WebView Worker 无法装载", plugin)
+        }
+        val sourceProblem = checkJsSources(archive, warnings)
+        if (sourceProblem != null) {
+            log.step("源码适配检查未通过：$sourceProblem")
+            fail("unsupported", sourceProblem, plugin)
+        }
+        log.step("源码适配检查通过：Electron/未实现内建引用已登记警告，交由通用管线 stub")
+
+        collectCompatWarnings(checkManifest, archive, warnings, log)
+
+        val adapted = adaptSources(archive, name, warnings, log)
+        val files = LinkedHashMap(adapted.files)
+        val lowered = adapted.loweredFiles
+        // bundle/父子包插件的兄弟包不在单个归档里，从 registry 补齐闭包；
+        // 补不齐的如实记 warning，不生成空壳 insert。
+        val initialAvailable = overlayPackageNames(files.keys) + baseImagePackages()
+        val closure = resolveNpmClosure(checkManifest, name, registry, initialAvailable, warnings, log)
+        files.putAll(closure.files)
+        for (entry in files.keys) {
+            if (entry.toByteArray(Charsets.UTF_8).size > 255) {
+                fail("path-too-long", "VFS 条目路径超过 ustar 限制：$entry")
+            }
+        }
+        if (!files.containsKey("node_modules/$name/package.json")) {
+            fail("invalid-package", "归档缺少 package.json，无法按包名挂载")
+        }
+        log.step("overlay 条目准备完成：${files.size} 个文件，降级 ${lowered.length()} 个")
+
+        val available = overlayPackageNames(files.keys) + baseImagePackages()
+        val patchInfo = buildHomePatch(name, archive, warnings, available)
+        files["home/cordis.patch.yml"] = patchInfo.first.toByteArray(Charsets.UTF_8)
+        log.step("生成 home/cordis.patch.yml：来源=${patchInfo.second}，挂载行=${patchInfo.third}")
+        for (w in 0 until warnings.length()) log.step("警告：${warnings.optString(w)}")
+
+        val id = overlayId(name, version)
+        val installed = registerOverlayStream(id, name, tarball, files)
+        log.step("overlay 已注册：id=$id，${installed.length()} 字节，路径=${installed.absolutePath}")
+        log.step("激活结果：待重载页面；请用 window.__DSH_BOOT__.entries 验证，Kotlin 侧不声称已激活")
+
+        val adaptation = JSONObject()
+            .put("overlayId", id)
+            .put("overlayPath", installed.absolutePath)
+            .put("overlayBytes", installed.length())
+            .put("files", files.size)
+            .put("loweredFiles", lowered)
+            .put("rewriteCounts", adapted.rewriteCounts)
+            .put("warnings", warnings)
+            .put("dependencyClosure", JSONObject()
+                .put("resolved", JSONArray(closure.resolved))
+                .put("missing", JSONArray(closure.missing)))
+            .put("patchSource", patchInfo.second)
+            .put("patchRows", patchInfo.third)
+            .put("restartRequired", true)
+            .put(
+                "note",
+                "overlay 经 /api/plugin-overlays 在 Worker 启动前装载；请重载页面后再用 " +
+                    "window.__DSH_BOOT__.entries 验证。Kotlin 侧不能证明 Cordis 插件已激活。",
+            )
+        return ok(plugin, adaptation, "已生成并注册 overlay（id=$id），等待重载页面激活")
     }
 
     /**
@@ -539,7 +778,7 @@ class PluginAutoAdapter(
     private fun parseSpec(raw: String): Spec {
         val text = raw.trim()
         val match = packageSpec.matchEntire(text)
-            ?: fail("invalid-spec", "仅支持 npm 包名（可带 @scope 与精确版本，例如 @scope/name@1.2.3）；Git/URL/本地路径属于桌面 CLI，本项目不接收")
+            ?: fail("invalid-spec", "仅支持 npm 包名（可带 @scope 与精确版本，例如 @scope/name@1.2.3）；公开 Git 仓库请用 git+https 归档地址，本地路径属于桌面 CLI")
         val name = (match.groupValues[1] + match.groupValues[2])
         return Spec(name, match.groupValues[3].ifBlank { null })
     }
