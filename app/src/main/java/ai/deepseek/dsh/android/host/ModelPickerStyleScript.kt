@@ -18,19 +18,22 @@ object ModelPickerStyleScript {
   if (window.__DSH_MODEL_PICKER_STYLE__) return;
   window.__DSH_MODEL_PICKER_STYLE__ = true;
 
-  // 触发器：白底胶囊、贴文字、深色字。
+  // 触发器：参考 App 内其他按钮（"选择工作区"/"标准模式"/"+"）的中性半透明风格。
+  // 不用写死白色底 + 深色字——那样在暗色主题里是一块刺眼白胶囊。
+  // 中性灰半透明底在亮/暗主题下都可见；color:inherit 直接沿用 DSH 的主题文字色。
   var triggerCSS = '[class*="XgL0oq_trigger"]{' +
-    'background:rgba(255,255,255,0.95)!important;' +
-    'color:#0F1115!important;' +
-    'border:1px solid rgba(0,0,0,0.06)!important;' +
+    'background:rgba(127,127,127,0.16)!important;' +
+    'color:inherit!important;' +
+    'border:1px solid rgba(127,127,127,0.22)!important;' +
     'border-radius:8px!important;' +
     'padding:2px 8px!important;margin-left:6px!important;' +
     'width:fit-content!important;min-width:0!important;max-width:none!important;' +
     'white-space:nowrap!important;flex:0 0 auto!important;}' +
     '[class*="XgL0oq_root"]{width:fit-content!important;min-width:0!important;}';
 
-  // 菜单白底/圆角/可见内容；不改任何布局属性（避免误伤一级菜单 cell）。
-  var menuCSS = '[class*="XgL0oq_menu"],[class*="_59QN7a_surface"]{' +
+  // 只给模型菜单补白底/圆角。绝不能用通用 _59QN7a_surface（所有弹层都有），
+  // 否则会把设置/权限等所有菜单都染成白卡并参与下面的定位。
+  var menuCSS = '[class*="XgL0oq_menu"]{' +
     'background:#ffffff!important;' +
     'border:1px solid rgba(0,0,0,0.08)!important;' +
     'box-shadow:0 8px 24px rgba(0,0,0,0.12)!important;' +
@@ -56,7 +59,8 @@ object ModelPickerStyleScript {
       var tr = trigger.getBoundingClientRect();
       if (tr.width === 0) return;
 
-      Array.prototype.forEach.call(document.querySelectorAll('[class*="XgL0oq_menu"],[class*="_59QN7a_surface"]'), function (menu) {
+      // 只处理模型菜单 XgL0oq_menu；通用 surface 属于所有弹层，碰了就会让所有菜单跑到右下角。
+      Array.prototype.forEach.call(document.querySelectorAll('[class*="XgL0oq_menu"]'), function (menu) {
         // 关键：上游 groups 是 position:fixed（锚点定位），会脱离卡片浮在页面别处。
         // 改回 static 让它回到卡片内正常文档流，文字才会落在白底里。
         Array.prototype.forEach.call(menu.querySelectorAll('[class*="XgL0oq_groups"]'), function (g) {
