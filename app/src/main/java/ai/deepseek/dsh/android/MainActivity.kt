@@ -76,6 +76,14 @@ class MainActivity : AppCompatActivity() {
         ai.deepseek.dsh.android.host.DirectoryPicker.complete(uri)
     }
 
+    /**
+     * 「另存为」：SAF CREATE_DOCUMENT。MIME 在注册时固定为通配类型，具体文件名由
+     * FileActions 的 suggestedName 传入；系统返回的目标 Uri 交回 FileActions 写字节。
+     */
+    private val saveAsPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        ai.deepseek.dsh.android.host.FileActions.completeSaveAs(uri)
+    }
+
     /** 每次拍照请求独占一个 latch/结果，避免并发调用互相串扰。 */
     private class CameraRequest(
         val captureFile: java.io.File,
@@ -187,6 +195,10 @@ class MainActivity : AppCompatActivity() {
         val dshApp = application as DshApplication
         dshApp.localHost.directoryPicker = {
             runOnUiThread { workspacePicker.launch(null) }
+        }
+        // 「另存为」的 SAF 对话框必须从 Activity 启动；FileActions 只保留一个名称参数。
+        ai.deepseek.dsh.android.host.FileActions.saveLauncher = { name ->
+            runOnUiThread { saveAsPicker.launch(name) }
         }
         // OAuth 浏览器跳转需要真实的 Activity context 才能在主线程外可靠启动 Intent。
         ai.deepseek.dsh.android.bridge.CapabilityManager.bindActivity(this)

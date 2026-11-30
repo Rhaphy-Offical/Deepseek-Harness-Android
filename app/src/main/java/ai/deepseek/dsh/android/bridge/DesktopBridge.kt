@@ -122,6 +122,22 @@ class DesktopBridge(
             "device.info" -> resolve(id, JSONObject().put("value", deviceInfo()))
             "clipboard.readImage" -> resolve(id, readClipboardImage())
             "file.save" -> resolve(id, saveFile(payload))
+            // 交接文件：在文件夹中显示 / 默认应用打开 / 另存为（SAF）。
+            // 结果统一为 {ok, ...}；另存为等待系统对话框返回后才 resolve 同一 id。
+            "file.reveal" -> resolve(id, ai.deepseek.dsh.android.host.FileActions.revealInFolder(payload.optString("path")))
+            "file.openWith" -> resolve(id, ai.deepseek.dsh.android.host.FileActions.openWithDefaultApp(payload.optString("path")))
+            "file.saveAs" -> {
+                val actions = ai.deepseek.dsh.android.host.FileActions
+                val result = actions.requestSaveAs(payload.optString("path"))
+                if (result.optBoolean("pending") == true) {
+                    actions.onSaveResult = { ok, message ->
+                        emit("file.saveAs.result", JSONObject().put("ok", ok).put("message", message))
+                        resolve(id, JSONObject().put("ok", ok).put("message", message))
+                    }
+                } else {
+                    resolve(id, result)
+                }
+            }
             "directory.pick" -> {
                 // SAF 选择必须等用户操作，放到独立线程，避免阻塞 WebView 的 JS 线程。
                 val h = host

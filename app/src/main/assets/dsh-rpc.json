@@ -18,7 +18,7 @@
           "model": "deepseek-v4-flash",
           "attachedSessions": 0,
           "home": "/storage/emulated/0",
-          "canOpenPath": false,
+          "canOpenPath": true,
           "platform": "android",
           "variant": "dsh-android-local"
         }

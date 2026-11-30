@@ -805,7 +805,8 @@ class DeviceTypertBridge(private val context: Context) {
             .put("cwd", workspace.ifBlank { shell.appHome() })
             .put("home", workspace.ifBlank { DEFAULT_HOME })
             .put("attachedSessions", 0)
-            .put("canOpenPath", false)
+            // Android 交接文件已接入 FileActions（show in folder / 默认应用打开 / 另存为）。
+            .put("canOpenPath", true)
             .put("platform", "android")
             .put("variant", "dsh-android-local")
             .put("shellBackend", backend)

@@ -157,7 +157,7 @@ window.__ModuleLoader__.load({
 		}
 		//#endregion
 		//#region \0dsh-css:/home/runner/work/deepseek-harness/deepseek-harness/packages/client/ui-deliverables/src/client/ProducedFiles.module.css.mjs
-		const css = ".P4kPIW_root{grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:6px 8px;margin-top:16px;font-size:13px;line-height:22px;display:grid;position:relative}.P4kPIW_label{color:var(--dsw-alias-label-tertiary);grid-area:1/1}.P4kPIW_row{flex-wrap:nowrap;grid-area:1/2;align-items:center;gap:8px;min-width:0;display:flex;overflow:hidden}.P4kPIW_file{text-overflow:ellipsis;white-space:nowrap;background:var(--dsw-alias-interactive-bg-hover);max-width:320px;color:var(--dsw-alias-label-secondary);font:inherit;cursor:pointer;border:none;border-radius:6px;flex:none;margin:0;padding:0 8px;overflow:hidden}.P4kPIW_file:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}.P4kPIW_file:focus-visible,.P4kPIW_showFolder:focus-visible{box-shadow:inset 0 0 0 2px var(--dsw-alias-border-l3);outline:none}.P4kPIW_more{white-space:nowrap;color:var(--dsw-alias-label-tertiary);flex:none}.P4kPIW_showFolder{color:var(--dsw-alias-label-tertiary);font:inherit;cursor:pointer;background:0 0;border:none;border-radius:4px;grid-area:2/2;justify-self:start;margin:0;padding:0 2px;line-height:20px}.P4kPIW_showFolder:hover{color:var(--dsw-alias-label-secondary);text-decoration:underline}.P4kPIW_measure{visibility:hidden;pointer-events:none;contain:strict;width:0;height:0;position:absolute;overflow:hidden}.P4kPIW_probe{width:max-content;position:absolute;inset:0 auto auto 0}";
+		const css = ".P4kPIW_root{grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:6px 8px;margin-top:16px;font-size:13px;line-height:22px;display:grid;position:relative}.P4kPIW_label{color:var(--dsw-alias-label-tertiary);grid-area:1/1}.P4kPIW_row{flex-wrap:nowrap;grid-area:1/2;align-items:center;gap:8px;min-width:0;display:flex;overflow:hidden}.P4kPIW_item{display:inline-flex;align-items:center;gap:4px;min-width:0;flex:none}.P4kPIW_acts{display:inline-flex;align-items:center;gap:2px;opacity:.55}.P4kPIW_item:hover .P4kPIW_acts,.P4kPIW_item:focus-within .P4kPIW_acts{opacity:1}.P4kPIW_act{color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11px;line-height:18px;cursor:pointer;background:var(--dsw-alias-interactive-bg-hover);border:none;border-radius:4px;flex:none;margin:0;padding:0 5px}.P4kPIW_act:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-active)}.P4kPIW_act:focus-visible{box-shadow:inset 0 0 0 2px var(--dsw-alias-border-l3);outline:none}.P4kPIW_file{text-overflow:ellipsis;white-space:nowrap;background:var(--dsw-alias-interactive-bg-hover);max-width:320px;color:var(--dsw-alias-label-secondary);font:inherit;cursor:pointer;border:none;border-radius:6px;flex:none;margin:0;padding:0 8px;overflow:hidden}.P4kPIW_file:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}.P4kPIW_file:focus-visible,.P4kPIW_showFolder:focus-visible{box-shadow:inset 0 0 0 2px var(--dsw-alias-border-l3);outline:none}.P4kPIW_more{white-space:nowrap;color:var(--dsw-alias-label-tertiary);flex:none}.P4kPIW_showFolder{color:var(--dsw-alias-label-tertiary);font:inherit;cursor:pointer;background:0 0;border:none;border-radius:4px;grid-area:2/2;justify-self:start;margin:0;padding:0 2px;line-height:20px}.P4kPIW_showFolder:hover{color:var(--dsw-alias-label-secondary);text-decoration:underline}.P4kPIW_measure{visibility:hidden;pointer-events:none;contain:strict;width:0;height:0;position:absolute;overflow:hidden}.P4kPIW_probe{width:max-content;position:absolute;inset:0 auto auto 0}";
 		const tagId = "@deepseek-ai/dsh-client-ui-deliverables/ProducedFiles.module.css";
 		if (typeof document !== "undefined" && document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId) + "]") === null) {
 			const tag = document.createElement("style");
@@ -167,7 +167,10 @@ window.__ModuleLoader__.load({
 			document.head.appendChild(tag);
 		}
 		var ProducedFiles_module_css_default = {
+			"act": "P4kPIW_act",
+			"acts": "P4kPIW_acts",
 			"file": "P4kPIW_file",
+			"item": "P4kPIW_item",
 			"label": "P4kPIW_label",
 			"measure": "P4kPIW_measure",
 			"more": "P4kPIW_more",
@@ -215,6 +218,21 @@ window.__ModuleLoader__.load({
 		function ProducedFiles({ matched: paths, openFile, isLoopback, useHostDescription, t }) {
 			const hostCanOpenPath = useHostDescription((description) => description?.canOpenPath === true);
 			const canOpenPath = isLoopback && hostCanOpenPath;
+			// Android 原生交接动作由宿主注入 __DSH_POST__ 与标记；其余平台保持原样的页面内打开。
+			const canUseSystemActions = canOpenPath && typeof window !== "undefined" &&
+				typeof window.__DSH_POST__ === "function" && window.__DSH_FILE_ACTIONS_ANDROID__ === true;
+			const systemAction = (type, path) => {
+				window.__DSH_POST__(type, { path }).catch(() => {});
+			};
+			const sysBtn = (type, path, label, glyph) => (0, react_jsx_runtime.jsx)("button", {
+				type: "button",
+				className: ProducedFiles_module_css_default.act,
+				title: label,
+				"aria-label": label,
+				"data-dsh-file-action": type,
+				onClick: () => { systemAction(type, path); },
+				children: glyph
+			});
 			const limit = Math.min(paths.length, SHOWN_LIMIT);
 			const [shownCount, setShownCount] = (0, react.useState)(limit);
 			const rowRef = (0, react.useRef)(null);
@@ -263,25 +281,40 @@ window.__ModuleLoader__.load({
 						ref: rowRef,
 						className: ProducedFiles_module_css_default.row,
 						"data-produced-files-row": true,
-						children: [shown.map((path) => (0, react_jsx_runtime.jsx)("button", {
-							type: "button",
-							className: ProducedFiles_module_css_default.file,
-							title: path,
-							"aria-label": t("produced.open", { name: path }),
-							onClick: () => {
-								openFile(path);
-							},
-							children: basename(path)
-						}, path)), hidden > 0 && (0, react_jsx_runtime.jsx)("span", {
+						children: [shown.map((path) => (0, react_jsx_runtime.jsxs)("span", {
+							className: ProducedFiles_module_css_default.item,
+							key: path,
+							children: [
+								(0, react_jsx_runtime.jsx)("button", {
+									type: "button",
+									className: ProducedFiles_module_css_default.file,
+									title: path,
+									"aria-label": t("produced.open", { name: path }),
+									onClick: () => {
+										openFile(path);
+									},
+									children: basename(path)
+								}),
+								canUseSystemActions && (0, react_jsx_runtime.jsxs)("span", {
+									className: ProducedFiles_module_css_default.acts,
+									children: [
+										sysBtn("file.reveal", path, t("produced.showInFolder"), "⌖"),
+										sysBtn("file.openWith", path, t("produced.openWith"), "↗"),
+										sysBtn("file.saveAs", path, t("produced.saveAs"), "⇩")
+									]
+								})
+							]
+						})), hidden > 0 && (0, react_jsx_runtime.jsx)("span", {
 							className: ProducedFiles_module_css_default.more,
 							children: moreLabel(t, hidden)
 						})]
 					}),
-					hidden > 0 && canOpenPath && (0, react_jsx_runtime.jsx)("button", {
+					(hidden > 0 || canUseSystemActions) && canOpenPath && (0, react_jsx_runtime.jsx)("button", {
 						type: "button",
 						className: ProducedFiles_module_css_default.showFolder,
 						onClick: () => {
-							openFile(".");
+							if (canUseSystemActions) systemAction("file.reveal", ".");
+							else openFile(".");
 						},
 						children: t("produced.showInFolder")
 					}),
@@ -315,6 +348,8 @@ window.__ModuleLoader__.load({
 			"produced.moreOne": "+ 1 个文件",
 			"produced.more": "+ {count} 个文件",
 			"produced.open": "打开 {name}",
+			"produced.openWith": "用默认应用打开",
+			"produced.saveAs": "另存为",
 			"produced.showInFolder": "在文件夹中显示"
 		};
 		/** English dictionary (same key set). */
@@ -323,6 +358,8 @@ window.__ModuleLoader__.load({
 			"produced.moreOne": "+ 1 file",
 			"produced.more": "+ {count} files",
 			"produced.open": "Open {name}",
+			"produced.openWith": "Open with default app",
+			"produced.saveAs": "Save as",
 			"produced.showInFolder": "Show in folder"
 		};
 		//#endregion

@@ -3,4 +3,8 @@
     <cache-path name="cache" path="." />
     <files-path name="files" path="." />
     <external-cache-path name="external_cache" path="." />
+    <!-- 交接文件位于工作区（默认 /storage/emulated/0 下），必须让 FileProvider 能映射它们。 -->
+    <external-path name="external_files" path="." />
+    <!-- SAF 选中的工作区可能在其他存储卷，兜底允许把任意绝对路径映射为 content Uri。 -->
+    <root-path name="root" path="." />
 </paths>

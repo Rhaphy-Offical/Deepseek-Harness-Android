@@ -526,7 +526,8 @@ internal class DshHostEngine(private val context: Context) {
             "host.workspace.remove" -> hostWorkspaceRemove(payload)
             "host.listDirectory" -> listDirectory(payload)
             "host.createDirectory" -> createDirectory(payload)
-            "host.openPath" -> JSONObject().put("opened", true)
+            // 交接文件：目录 → 文件管理定位；文件 → 默认应用打开（FileProvider + chooser）。
+            "host.openPath" -> FileActions.openPath(payload.optString("path"))
 
             "workspace.list" -> workspaceList()
             "workspace.create" -> workspaceCreate(payload)

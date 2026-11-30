@@ -16,6 +16,7 @@ package ai.deepseek.dsh.android.host
  *   同一套 dialog 委托和原生内容显示/恢复逻辑。内置插件面板按官方卡片形态复刻
  *   （会话插件 29 项 / 全局插件独立分组），不再走 plugin.manager.* 桥。
  * - JsBridgeScript.SCRIPT：__dsh 运行时（网络/文件/命令），与设置页 UI 无关。
+ * - FileActionsScript.SCRIPT：交接文件的三个系统动作入口（右侧栏文件行 + 交付物 chip 兜底）。
  * - PerfFix.SCRIPT：CSS containment + 显式共享节流 observer API（rAF + debounce + Set 去重），
  *   不改动任何既有 observer 的行为，UiLayoutFix 的同步菜单定位保持不变。
  * - UiLayoutFix.SCRIPT：仅修正 portaled 菜单定位，不改设置页内容。
@@ -55,6 +56,8 @@ object InjectedScripts {
             PluginInstallScript.SCRIPT + "\n" +
             CredentialInputScript.SCRIPT + "\n" +
             JsBridgeScript.SCRIPT + "\n" +
+            // 交接文件：右侧栏文件行 / 交付物 chip 的 show in folder / 默认应用打开 / 另存为入口。
+            FileActionsScript.SCRIPT + "\n" +
             ai.deepseek.dsh.android.host.PerfFix.SCRIPT + "\n" +
             UiLayoutFix.SCRIPT + "\n" +
             SwipeSidebarScript.SCRIPT + "\n" +

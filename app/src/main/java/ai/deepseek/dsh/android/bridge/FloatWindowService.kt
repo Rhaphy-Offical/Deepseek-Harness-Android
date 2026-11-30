@@ -1,5 +1,7 @@
 package ai.deepseek.dsh.android.bridge
 
+import android.animation.ValueAnimator
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -21,11 +23,13 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -56,6 +60,9 @@ class FloatWindowService : Service() {
     /** 展开前面板的锚点 x（像素），收起时恢复，避免每次展开都滑到固定位置。 */
     private var anchorX: Int? = null
     private var anchorY: Int? = null
+
+    /** 拖动松手后的边缘吸附动画；再次按下或窗口 detach 时取消。 */
+    private var snapAnimator: ValueAnimator? = null
 
     /** 默认折叠：只有 Logo。展开后才显示完整面板。 */
     internal var collapsed = true
@@ -181,6 +188,12 @@ class FloatWindowService : Service() {
             return START_STICKY
         }
         if (action == ACTION_RESUME) {
+            // 与 PAUSE 异步到达时：若本 App 已有 resumed Activity，绝不把悬浮窗挂回来
+            // （否则会盖在自己界面/系统弹窗之上，表现为「与系统冲突」）。
+            if (foregroundCount > 0) {
+                Log.i(TAG, "onStartCommand resume skipped: activity in foreground")
+                return START_STICKY
+            }
             if (!Settings.canDrawOverlays(this)) {
                 permissionMissing = true
                 stopSelf()
@@ -197,7 +210,13 @@ class FloatWindowService : Service() {
             Log.i(TAG, "onStartCommand resume (window reattached)")
             return START_STICKY
         }
-        promoteToForeground()
+        if (!promoteToForeground()) {
+            // 前台服务没起来就绝不 addView：后台窗口会被系统随时回收，表现为闪现/崩溃。
+            lastError = "前台服务启动失败：${lastError ?: "未知错误"}，未挂载悬浮窗"
+            Log.w(TAG, lastError.orEmpty())
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (!Settings.canDrawOverlays(this)) {
             val reason = "悬浮窗权限未授予（SYSTEM_ALERT_WINDOW）"
             lastError = reason
@@ -225,6 +244,8 @@ class FloatWindowService : Service() {
     }
 
     override fun onDestroy() {
+        snapAnimator?.cancel()
+        snapAnimator = null
         pollHandler?.removeCallbacksAndMessages(null)
         pollThread?.quitSafely()
         pollThread = null
@@ -245,24 +266,29 @@ class FloatWindowService : Service() {
         super.onDestroy()
     }
 
-    private fun promoteToForeground() {
+    /** 返回是否真正进入前台；失败时调用方不得挂载 overlay。 */
+    private fun promoteToForeground(): Boolean {
         val notification = buildNotification("DSH 悬浮窗启动中")
-        if (Build.VERSION.SDK_INT >= 34) {
+        return if (Build.VERSION.SDK_INT >= 34) {
             val typed = runCatching {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             }.onFailure {
                 lastError = it.message ?: it.javaClass.simpleName
                 Log.w(TAG, "startForeground(specialUse) failed: ${it.message}")
             }.isSuccess
-            if (!typed) {
+            if (typed) {
+                true
+            } else {
                 @Suppress("DEPRECATION")
                 runCatching { startForeground(NOTIFICATION_ID, notification) }
                     .onFailure { lastError = "fallback: ${it.message ?: it.javaClass.simpleName}" }
+                    .isSuccess
             }
         } else {
             @Suppress("DEPRECATION")
             runCatching { startForeground(NOTIFICATION_ID, notification) }
                 .onFailure { lastError = it.message ?: it.javaClass.simpleName }
+                .isSuccess
         }
     }
 
@@ -305,6 +331,8 @@ class FloatWindowService : Service() {
 
     /** 只从 WindowManager 移除视图，服务/轮询保持，切后台可毫秒级恢复。 */
     private fun detachWindow() {
+        snapAnimator?.cancel()
+        snapAnimator = null
         windowView?.let { view ->
             try { windowManager?.removeViewImmediate(view) }
             catch (e: Exception) { Log.w(TAG, "detach removeView failed: ${e.message}") }
@@ -322,13 +350,31 @@ class FloatWindowService : Service() {
                 dp(LOGO_SIZE_DP), WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    // Logo 态必须不可聚焦：否则 overlay 抢走前台 App 的按键焦点，
+                    // 系统 BACK 事件只会发给这个不会处理它的窗口，表现为「返回键被吞」。
+                    // 展开面板时由 setExpanded() 临时清掉该 flag 来接管 BACK。
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT,
             )
             params.gravity = Gravity.TOP or Gravity.START
             params.x = 48
             params.y = 180
             params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+            // 仅在展开态（窗口可聚焦）收到 BACK；收起面板并把按键交还系统。
+            // Logo 态窗口 NOT_FOCUSABLE，这里不会收到任何按键，BACK 直达前台 Activity。
+            view.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_BACK &&
+                    event.action == KeyEvent.ACTION_UP && !collapsed
+                ) {
+                    setExpanded(false)
+                    true
+                } else {
+                    false
+                }
+            }
+            // 展开态需要根布局可持有按键焦点；Logo 态窗口本身 NOT_FOCUSABLE，不影响系统。
+            view.isFocusable = true
+            view.isFocusableInTouchMode = true
             wm.addView(view, params)
             windowManager = wm
             windowView = view
@@ -364,6 +410,14 @@ class FloatWindowService : Service() {
             params.flags = params.flags and WindowManager.LayoutParams.FLAG_BLUR_BEHIND.inv()
             params.blurBehindRadius = 0
         }
+        // 与系统按键焦点共存：Logo 态窗口始终 NOT_FOCUSABLE（BACK/手势直接交给前台 App）；
+        // 只有用户主动展开聊天面板时才临时可聚焦，用于接收 BACK 收起面板。
+        if (expanded) {
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        } else {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            view.findFocus()?.clearFocus()
+        }
         val bounds = screenBounds()
         val margin = dp(12) // 像素边距，与 params 同单位
         val maxW = bounds.first - margin * 2
@@ -396,7 +450,11 @@ class FloatWindowService : Service() {
         catch (e: Exception) { Log.w(TAG, "updateViewLayout(shape) failed: ${e.message}") }
         updateNotification(if (expanded) "DSH 悬浮窗已展开" else "DSH 悬浮图标（点击展开）")
         // 展开首帧立即刷新会话，避免最多 1s 的旧标题闪现。
-        if (expanded) refreshNow()
+        if (expanded) {
+            // 窗口已切为可聚焦，让根布局拿到焦点，BACK 才能稳定分发到 OnKeyListener。
+            view.requestFocus()
+            refreshNow()
+        }
     }
 
     /** 当前可用屏幕宽高（像素，与 WindowManager.LayoutParams.x/y/width 同单位）。 */
@@ -566,6 +624,9 @@ class FloatWindowService : Service() {
         handle.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    // 取消上一次边缘吸附动画，避免动画与手指争抢 params.x。
+                    snapAnimator?.cancel()
+                    snapAnimator = null
                     startX = params.x
                     startY = params.y
                     touchX = event.rawX
@@ -580,17 +641,57 @@ class FloatWindowService : Service() {
                     if (moved) {
                         params.x = startX + dx
                         params.y = startY + dy
+                        // 与系统栏共存：拖动全程夹在屏幕内，避免窗口跑到屏幕外或盖住状态栏。
+                        clampToScreen(params, screenBounds())
                         try { wm.updateViewLayout(windowView, params) }
                         catch (e: Exception) { Log.w(TAG, "updateViewLayout(drag) failed: ${e.message}") }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) onClick()
+                    if (!moved) onClick() else snapToEdge()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (moved) snapToEdge()
                     true
                 }
                 else -> false
             }
+        }
+    }
+
+    /** 松手后按 x 中点吸附到最近左右边缘（保留 12dp 边距），用短缓动动画平滑过去。 */
+    private fun snapToEdge() {
+        val view = windowView ?: return
+        val params = layoutParams ?: return
+        val wm = windowManager ?: return
+        val bounds = screenBounds()
+        val margin = dp(12)
+        val w = if (params.width > 0) params.width else dp(LOGO_SIZE_DP)
+        val leftX = margin
+        val rightX = maxOf(margin, bounds.first - w - margin)
+        val target = if (params.x <= (leftX + rightX) / 2) leftX else rightX
+        // 展开态拖动后的落点成为新锚点：× / BACK 收起时回到吸附位置，而不是旧坐标。
+        if (anchorX != null) {
+            anchorX = target
+            anchorY = params.y
+        }
+        snapAnimator?.cancel()
+        if (target == params.x) return
+        val from = params.x
+        ValueAnimator.ofInt(from, target).apply {
+            duration = SNAP_DURATION_MS
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val p = layoutParams ?: return@addUpdateListener
+                p.x = anim.animatedValue as Int
+                try { wm.updateViewLayout(view, p) }
+                catch (e: Exception) { anim.cancel() }
+                if (anim.animatedFraction >= 1f) snapAnimator = null
+            }
+            snapAnimator = this
+            start()
         }
     }
 
@@ -620,6 +721,8 @@ class FloatWindowService : Service() {
         private const val RPC_PORT = 3080
         private const val LOGO_SIZE_DP = 52
         private const val PANEL_WIDTH_DP = 300
+        /** 松手吸附动画时长，足够平滑又不拖沓。 */
+        private const val SNAP_DURATION_MS = 220L
 
         @Volatile private var instance: FloatWindowService? = null
         @Volatile private var running = false
@@ -837,9 +940,12 @@ class FloatWindowService : Service() {
             runCatching { ContextCompat.startForegroundService(ctx, serviceIntent(ACTION_PAUSE)) }
         }
 
-        fun onActivityPaused() {
+        fun onActivityPaused(activity: Activity? = null) {
             if (foregroundCount > 0) foregroundCount -= 1
             if (foregroundCount != 0 || userDisabled || permissionMissing) return
+            // 旋转/配置变更会立刻 resumed 同一个 Activity；此时显示悬浮窗只会闪一下并
+            // 与自己的界面抢焦点，直接跳过这一轮（count 已归零，下一次 resume 会再 +1）。
+            if (activity?.isChangingConfigurations == true) return
             val ctx = appContext ?: return
             if (running) {
                 // 服务仍在：毫秒级重新挂上 window。
