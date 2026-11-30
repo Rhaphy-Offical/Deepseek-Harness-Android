@@ -1529,9 +1529,11 @@ class LocalDshHost(private val context: Context) {
         }
     }
 
-    /** 相对路径按 root 解析，绝对路径也必须落在 root 内；用 canonical 路径防 .. 穿越与软链逃逸。 */
+    /** VFS 别名、相对路径、绝对路径都按 root 解析；用 canonical 路径防 .. 穿越与软链逃逸。 */
     private fun resolveInside(root: File, raw: String): File? {
-        val candidate = if (raw.startsWith("/")) File(raw) else File(root, raw)
+        val mapped = DeviceWorkspacePaths.workspaceRelative(raw) ?: raw
+        val candidate = if (mapped.isEmpty() || mapped == ".") root
+                        else if (mapped.startsWith("/")) File(mapped) else File(root, mapped)
         val canonical = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
         val rootPath = root.absolutePath.trimEnd('/') + "/"
         val inside = canonical.absolutePath == root.absolutePath || canonical.absolutePath.startsWith(rootPath)

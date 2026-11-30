@@ -240,6 +240,10 @@ class DeviceTypertBridge(private val context: Context) {
 
         // 非主存储 SAF 工作区只有 URI，没有可直接 File 化的路径；委托 DirectoryPicker 列根目录。
         if (rootUri != null && isContentUri(rootUri)) {
+            // VFS 别名只对应 file-backed 工作区；SAF URI 工作区没有可 File 化的路径。
+            if (requested != null && requested.startsWith("/dsh/")) {
+                fail("WORKSPACE_NOT_FILE_BACKED", "SAF URI 工作区不支持 VFS 路径: $requested")
+            }
             if (requested != null && requested != rootUri && !requested.startsWith(rootUri + "/")) {
                 fail("PATH_OUTSIDE_WORKSPACE", "路径越出 SAF 工作区: $requested")
             }
@@ -887,15 +891,18 @@ class DeviceTypertBridge(private val context: Context) {
         return root
     }
 
-    /** 绝对路径与相对（工作区）路径都接受；canonical 后必须仍在 root 内，软链接无法越界。 */
+    /** 绝对路径、相对（工作区）路径与 VFS 工作区别名都接受；canonical 后必须仍在 root 内，软链接无法越界。 */
     private fun resolveWithin(raw: String, root: File): File {
         if (raw.contains('\u0000')) fail("PATH_INVALID", "路径含非法字符")
-        val candidate = if (raw.isEmpty() || raw == ".") {
+        // 直连 RPC 可能把 /dsh/<name> 或 /dsh/workspace 原样传来；先归一成工作区相对
+        // 路径，再和 Worker 适配器发出的相对路径走同一套 canonical 边界校验。
+        val mapped = DeviceWorkspacePaths.workspaceRelative(raw) ?: raw
+        val candidate = if (mapped.isEmpty() || mapped == ".") {
             root
-        } else if (raw.startsWith("/") || WINDOWS_DRIVE.matches(raw)) {
-            File(raw)
+        } else if (mapped.startsWith("/") || WINDOWS_DRIVE.matches(mapped)) {
+            File(mapped)
         } else {
-            File(root, raw)
+            File(root, mapped)
         }
         val resolved = canonical(candidate.absolutePath)
         if (!isInside(resolved, root)) {
