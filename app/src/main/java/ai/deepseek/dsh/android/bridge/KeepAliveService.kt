@@ -17,6 +17,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import ai.deepseek.dsh.android.BuildConfig
 import ai.deepseek.dsh.android.R
+import ai.deepseek.dsh.android.host.AccessibilityState
 import org.json.JSONObject
 
 /**
@@ -54,6 +55,7 @@ class KeepAliveService : Service() {
                 DshAccessibilityService.diagnosticsJsonStatic().optString("recommendation")
             }.getOrDefault("diagnostics unavailable")
             Log.i(TAG, "watchdog a11y: $hint")
+            notifyIfA11yDropped()
         }
         return START_STICKY
     }
@@ -84,6 +86,72 @@ class KeepAliveService : Service() {
         running = false
         Log.i(TAG, "onDestroy")
         super.onDestroy()
+    }
+
+    /**
+     * a11y 在系统设置里仍是开启态但绑定已断（重开无线调试 / 进程被杀后 system_server
+     * 迟迟不重绑）时，发一条可点击直达无障碍设置的提醒。重绑只能由用户重新开关触发，
+     * 这里的机制是把「静默掉线」变成「10 分钟内必有一次可见提醒」。
+     *
+     * D8 补充：还有一种更隐蔽的掉线 —— 服务被系统从 `enabled_accessibility_services`
+     * 里**摘掉**（此时 enabled=false，而不是 enabled=true 且未连接）。旧逻辑
+     * `if (!enabled || connected) return` 把这种情况直接跳过了，用户既收不到提醒，
+     * 状态里也只看到「未开启」，完全看不出是「被系统摘掉」造成的。这里分开处理：
+     *  - 已连接 → 无事；
+     *  - 仍标记为开启但未连接 → 原有提醒（提示去重新开启）；
+     *  - 已被系统摘掉（曾连接过，现在不在启用列表里）→ 另一条提醒，文案直说
+     *    「已被系统关闭」并给出开启入口，而不是含糊的「已断开」。
+     */
+    private fun notifyIfA11yDropped() {
+        val enabled = runCatching { AccessibilityState.isEnabledInSettings(this) }.getOrDefault(false)
+        val connected = runCatching { AccessibilityState.isConnected() }.getOrDefault(true)
+        if (connected) return
+        val wasEverConnected = runCatching { DshAccessibilityService.wasEverConnected(this) }.getOrDefault(false)
+        if (!enabled && !wasEverConnected) return
+        val removedBySystem = !enabled && wasEverConnected
+        val prefs = getSharedPreferences("dsh_android", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        if (now - prefs.getLong(PREF_A11Y_NOTIFY_AT, 0L) < A11Y_NOTIFY_INTERVAL_MS) return
+        try {
+            prefs.edit().putLong(PREF_A11Y_NOTIFY_AT, now).apply()
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    CHANNEL_A11Y_ID,
+                    "无障碍连接提醒",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply { description = "DSH 无障碍能力掉线时提醒重新开启" }
+                manager.createNotificationChannel(channel)
+            }
+            val openSettings = PendingIntent.getActivity(
+                this,
+                REQUEST_A11Y_SETTINGS,
+                Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            manager.notify(
+                NOTIFICATION_ID_A11Y,
+                NotificationCompat.Builder(this, CHANNEL_A11Y_ID)
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle(
+                        if (removedBySystem) "DSH 无障碍服务已被系统关闭" else "DSH 无障碍服务已断开",
+                    )
+                    .setContentText(
+                        if (removedBySystem) {
+                            "系统已把 DSH 无障碍服务从启用列表中移除，点击重新开启后点按/输入等屏幕操作能力恢复"
+                        } else {
+                            "点击重新开启后，点按/输入等屏幕操作能力恢复"
+                        },
+                    )
+                    .setAutoCancel(true)
+                    .setContentIntent(openSettings)
+                    .build(),
+            )
+            Log.w(TAG, "a11y dropped: removedBySystem=$removedBySystem enabled=$enabled")
+        } catch (e: Exception) {
+            Log.w(TAG, "a11y reminder failed: ${e.message}")
+        }
     }
 
     private fun promoteToForeground() {
@@ -206,7 +274,12 @@ class KeepAliveService : Service() {
     companion object {
         private const val TAG = "DshKeepAlive"
         private const val CHANNEL_ID = "dsh_keep_alive"
+        private const val CHANNEL_A11Y_ID = "dsh_a11y_watchdog"
         private const val NOTIFICATION_ID = 1001
+        private const val NOTIFICATION_ID_A11Y = 1010
+        private const val PREF_A11Y_NOTIFY_AT = "a11y_notify_last_at"
+        private const val A11Y_NOTIFY_INTERVAL_MS = 10 * 60_000L
+        private const val REQUEST_A11Y_SETTINGS = 2006
         private const val ACTION_WATCHDOG = "ai.deepseek.dsh.android.keepalive.WATCHDOG"
         private const val ACTION_RESTART = "ai.deepseek.dsh.android.keepalive.RESTART"
         private const val REQUEST_WATCHDOG = 2002

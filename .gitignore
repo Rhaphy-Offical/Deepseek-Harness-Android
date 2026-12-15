@@ -21,3 +21,6 @@ Thumbs.db
 *.keystore
 keystore/
 gradle.properties.local
+
+# Large extracted runtime staging (runtime.tar is tracked via Git LFS)
+app/src/main/assets/runtime/

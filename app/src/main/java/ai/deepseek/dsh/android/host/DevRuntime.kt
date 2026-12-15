@@ -190,18 +190,38 @@ class DevRuntime(
 
             var filePassed = 0
             var fileFailed = 0
+            var fileErrorCode: String? = null
             if (!exec.ok) {
+                // D4：执行期失败（语法错误 / 运行时异常）与「零用例」是两类不同的问题，
+                // 必须用不同 code 与不同 name 报出来，否则无法判断该改源码还是该补用例。
                 fileFailed++
+                fileErrorCode = exec.code ?: "EXECUTION_ERROR"
                 failures.put(JSONObject().put("file", relative(file)).put("name", "<execution>")
                     .put("error", exec.message ?: exec.code ?: "执行失败")
-                    .put("code", exec.code ?: "EXECUTION_ERROR"))
+                    .put("code", fileErrorCode))
             } else {
-                val results = exec.envelope?.optJSONArray("results") ?: JSONArray()
+                // F4：结果信封经过三层包装：页面 __DSH_RUN_CODE__（{ok,value}）→
+                // MainActivity 求值器再包一层（{ok,value:S1obj}）→ TEST_TAIL 自身把
+                // results 放在 value.value 里。以前只读 envelope.results 永远是空数组，
+                // 每个测试文件都被误报 NO_TESTS_REGISTERED。这里沿 value 逐层向下找
+                // 第一个 results 数组，兼容各层包装形态。
+                var results: JSONArray? = null
+                var node: JSONObject? = exec.envelope
+                var depth = 0
+                while (node != null && depth < 6) {
+                    results = node.optJSONArray("results")
+                    if (results != null) break
+                    node = node.optJSONObject("value")
+                    depth++
+                }
+                if (results == null) results = JSONArray()
                 if (results.length() == 0) {
                     // 零测试绝不记作通过：不能把「什么都没测」伪装成绿色。
                     fileFailed++
+                    fileErrorCode = "NO_TESTS_REGISTERED"
                     failures.put(JSONObject().put("file", relative(file)).put("name", "<no tests>")
-                        .put("error", "该测试文件没有调用 test()/it()，结果不可信"))
+                        .put("code", fileErrorCode)
+                        .put("error", "该测试文件已执行但没有注册任何用例（未调用 test()/it()），结果不可信"))
                 }
                 for (i in 0 until results.length()) {
                     val row = results.optJSONObject(i) ?: continue
@@ -224,6 +244,7 @@ class DevRuntime(
                 .put("ok", fileFailed == 0 && filePassed > 0)
                 .put("passed", filePassed)
                 .put("failed", fileFailed)
+                .apply { fileErrorCode?.let { put("error", it) } }
                 .put("durationMs", exec.durationMs))
         }
 
@@ -405,7 +426,12 @@ class DevRuntime(
         } else {
             clean(args.optString("path").ifBlank { args.optString("file") })?.let(paths::add)
         }
-        val inline = clean(args.optString("code", "script"))
+        // D5：只有显式给出 code / script 时才追加 inline 步骤。
+        // 旧实现用 optString("code", "script")，未传 code 时默认值 "script" 会凭空变成一段源码，
+        // 追加一个必然失败的 <inline> 步骤，把整条 automate 拖成失败。
+        val inline = if (args.has("code")) clean(args.optString("code"))
+            else if (args.has("script")) clean(args.optString("script"))
+            else null
         if (paths.isEmpty() && inline == null) {
             return failure("SCRIPT_REQUIRED", "dev.automate 需要 path / files（工作区脚本）或 code")
         }
@@ -481,7 +507,7 @@ class DevRuntime(
      */
     private fun program(userCode: String, args: JSONObject, mode: Mode): String {
         val argLiteral = JSONObject.quote(args.toString())
-        val harness = if (mode == Mode.TEST) TEST_HARNESS else ""
+        val harness = if (mode == Mode.TEST) TEST_HARNESS + TEST_ALIASES else ""
         val tail = if (mode == Mode.TEST) TEST_TAIL else RUN_TAIL
         return """
 globalThis.__DEV_ARGS__ = JSON.parse($argLiteral);
@@ -572,8 +598,22 @@ $tail
         if (envelope == null) {
             if (!r.transportOk) {
                 val err = outer.optJSONObject("error")
-                r.code = err?.optString("code")?.ifBlank { null } ?: "EXECUTION_ERROR"
-                r.message = err?.optString("message")?.ifBlank { null } ?: raw.take(500)
+                val rawError = outer.optString("error").ifBlank { "" }
+                // D4：把「文件语法错误」与「文件已执行但没注册用例」区分开。
+                // WebView 侧的 new Function() 抛 SyntaxError 时，错误是字符串而非对象信封。
+                val text = err?.optString("message")?.ifBlank { null }
+                    ?: rawError.ifBlank { null }
+                    ?: raw.take(500)
+                r.code = when {
+                    text.contains("SyntaxError") -> "SYNTAX_ERROR"
+                    text.contains("ReferenceError") -> "REFERENCE_ERROR"
+                    else -> err?.optString("code")?.ifBlank { null } ?: "EXECUTION_ERROR"
+                }
+                r.message = if (r.code == "SYNTAX_ERROR") {
+                    "源码存在语法错误，未执行：$text"
+                } else {
+                    text
+                }
                 r.logs = mergeLogs(rawLogs, null)
             } else {
                 r.code = "EVAL_RESULT_INVALID"
@@ -583,7 +623,19 @@ $tail
             return r
         }
         r.envelope = envelope
-        r.logs = mergeLogs(rawLogs, envelope.optJSONArray("logs"))
+        // 真正的 console 捕获在 RUN_TAIL/TEST_TAIL 的 value.logs 里（外层再包了
+        // __DSH_RUN_CODE__ 与 MainActivity evaluator 两层）；以前只读 envelope.logs
+        // 恒为空数组，dev_run/dev_test 的 logs 永远丢失。
+        var structuredLogs: JSONArray? = null
+        var logNode: JSONObject? = envelope
+        var logDepth = 0
+        while (logNode != null && logDepth < 6) {
+            val arr = logNode.optJSONArray("logs")
+            if (arr != null && arr.length() > 0) { structuredLogs = arr; break }
+            logNode = logNode.optJSONObject("value")
+            logDepth++
+        }
+        r.logs = mergeLogs(rawLogs, structuredLogs ?: envelope.optJSONArray("logs"))
         if (!envelope.optBoolean("ok")) {
             r.code = "EXECUTION_ERROR"
             r.message = envelope.optString("error").ifBlank { "JS 执行抛出异常" }
@@ -834,6 +886,19 @@ $tail
 })();
 """
 
+        /**
+         * D4：把 harness 里的 test/it/describe/assert 提到「用户代码同一层作用域」的局部别名。
+         *
+         * 用户代码最终由 `new Function('__dsh','console','return (async function(){...})()')` 执行，
+         * 只挂 globalThis 并不保证在模块/函数作用域里能解析到同名标识符
+         * （例如页面在 module/worker realm 中运行时，globalThis 与闭包词法环境并非同一层）。
+         * 这里显式声明局部 const，别名直接取 harness 装好的实现，两种情况都能用。
+         */
+        const val TEST_ALIASES = """
+var test = globalThis.test, it = globalThis.it;
+var describe = globalThis.describe, assert = globalThis.assert;
+"""
+
         const val RUN_TAIL = """
 return (async function(){
   var logs = (globalThis.__DEV_LOGS__ || []).slice();
@@ -848,13 +913,14 @@ return (async function(){
 
         const val TEST_TAIL = """
 return (async function(){
-  var logs = (globalThis.__DEV_LOGS__ || []).slice();
-  var pending = (globalThis.__DEV_PENDING__ || []).slice();
-  var results = (globalThis.__DEV_TESTS__ || []).slice();
   try { await __devRuntimeValue__; }
-  catch(e){ results.push({name:'<file>', ok:false, error:String(e && e.message || e)}); }
-  try { await Promise.all(pending); }
-  catch(e){ results.push({name:'<async>', ok:false, error:String(e && e.message || e)}); }
+  catch(e){ (globalThis.__DEV_TESTS__ || (globalThis.__DEV_TESTS__ = [])).push({name:'<file>', ok:false, error:String(e && e.message || e)}); }
+  try { await Promise.all((globalThis.__DEV_PENDING__ || []).slice()); }
+  catch(e){ (globalThis.__DEV_TESTS__ || (globalThis.__DEV_TESTS__ = [])).push({name:'<async>', ok:false, error:String(e && e.message || e)}); }
+  // 用例结果必须在 await 之后取快照：异步 test() 的 rec 发生在 Promise 落定后，
+  // 之前先 slice 再 await 会把所有异步用例的结果丢掉。
+  var results = (globalThis.__DEV_TESTS__ || []).slice();
+  var logs = (globalThis.__DEV_LOGS__ || []).slice();
   return {ok:true, value:{ok:true, results:results, logs:logs}};
 })();
 """

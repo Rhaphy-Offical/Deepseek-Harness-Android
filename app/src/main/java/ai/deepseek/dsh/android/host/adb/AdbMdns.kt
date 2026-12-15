@@ -25,6 +25,7 @@ class AdbMdns(
     private var generation = 0
     private var listener = DiscoveryListener(this, generation)
     private val nsdManager: NsdManager = context.getSystemService(NsdManager::class.java)
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     private fun isCurrent(gen: Int): Boolean = running && gen == generation
 
@@ -80,7 +81,23 @@ class AdbMdns(
 
     private fun onServiceFound(gen: Int, info: NsdServiceInfo) {
         if (!isCurrent(gen)) return
-        nsdManager.resolveService(info, ResolveListener(this, gen))
+        resolveWithRetry(gen, info, 0)
+    }
+
+    /** resolve 失败重试入口；gen 不匹配或超过次数上限时静默放弃。 */
+    internal fun retryResolve(gen: Int, info: NsdServiceInfo, attempt: Int) {
+        if (attempt > MAX_RESOLVE_ATTEMPTS) {
+            Log.w(TAG, "resolve failed after $attempt attempts: ${info.serviceName}")
+            return
+        }
+        mainHandler.postDelayed({
+            if (isCurrent(gen)) resolveWithRetry(gen, info, attempt)
+        }, RESOLVE_RETRY_DELAY_MS * attempt)
+    }
+
+    private fun resolveWithRetry(gen: Int, info: NsdServiceInfo, attempt: Int) {
+        if (!isCurrent(gen)) return
+        nsdManager.resolveService(info, ResolveListener(this, gen, info, attempt))
     }
 
     private fun onServiceLost(gen: Int, info: NsdServiceInfo) {
@@ -145,8 +162,17 @@ class AdbMdns(
         }
     }
 
-    internal class ResolveListener(private val adbMdns: AdbMdns, private val gen: Int) : NsdManager.ResolveListener {
-        override fun onResolveFailed(nsdServiceInfo: NsdServiceInfo, i: Int) {}
+    internal class ResolveListener(
+        private val adbMdns: AdbMdns,
+        private val gen: Int,
+        private val info: NsdServiceInfo,
+        private val attempt: Int,
+    ) : NsdManager.ResolveListener {
+        override fun onResolveFailed(nsdServiceInfo: NsdServiceInfo, i: Int) {
+            // NsdManager 的 resolve 高频失败（ALREADY_ACTIVE / 超时都很常见）；
+            // 原实现直接放弃会导致「无线调试明明开着却连不上」。小幅延迟后重试。
+            adbMdns.retryResolve(gen, info, attempt + 1)
+        }
 
         override fun onServiceResolved(nsdServiceInfo: NsdServiceInfo) {
             adbMdns.onServiceResolved(gen, nsdServiceInfo)
@@ -157,5 +183,9 @@ class AdbMdns(
         const val TLS_CONNECT = "_adb-tls-connect._tcp"
         const val TLS_PAIRING = "_adb-tls-pairing._tcp"
         const val TAG = "AdbMdns"
+        /** resolve 失败的最大重试次数；NsdManager 在服务刚广播时常报 ALREADY_ACTIVE。 */
+        private const val MAX_RESOLVE_ATTEMPTS = 4
+        /** 重试基础延迟（毫秒），按尝试次数线性退避：200/400/600/800ms。 */
+        private const val RESOLVE_RETRY_DELAY_MS = 200L
     }
 }

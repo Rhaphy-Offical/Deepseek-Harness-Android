@@ -50,8 +50,37 @@ class DeviceTypertBridge(private val context: Context) {
     /** 宿主注入：让能力状态反映真实的浏览器/提权能力，而不是恒为 false 的占位值。 */
     @Volatile
     private var attachedHost: LocalDshHost? = null
+    /**
+     * 后台任务注册表（宿主注入同一个实例）。
+     * D10：任务状态/输出落盘，重启后仍可查询 —— 这个查询入口就是让落盘可见的地方。
+     */
+    @Volatile
+    private var jobsProvider: (() -> JSONArray)? = null
+
+    /**
+     * 后台任务启动器（宿主注入）。args: {command, label?} → {jobId}。
+     * 与 job_* 工具共享同一实例，因此这里启动的任务在 job_list 里同样可见。
+     */
+    @Volatile
+    private var jobStarter: ((String, String?) -> String)? = null
     /** 优先复用宿主持有的 shell；单独构造时才创建自己的实例。 */
     private val shell by lazy { attachedShell ?: DeviceShell(appContext) }
+    /** 真 Node.js / CPython 运行时，首次使用时从 assets 安装到 /data/local/tmp。 */
+    private val nativeRuntime by lazy {
+        NativeRuntime(appContext, { command, timeout -> shell.exec(command, null, timeout) }).also {
+            // 先探测现有通道是否存活，只掉线时才重建：无条件 mDNS+握手会把健康会话
+            // 拆掉重连，mDNS 偶发失败时反而退化成 app-uid（无法 exec /data/local/tmp）。
+            it.ensurePrivileges = { (attachedShell ?: shell).ensureChannel() }
+            it.toolchain = toolchain
+        }
+    }
+    /** C/C++ 工具链（仅 adb-wireless 通道可用）：pip 编译 C 扩展、设备端 cc 编译。 */
+    private val toolchain by lazy {
+        ToolchainInstaller(
+            { command, timeout -> shell.exec(command, null, timeout) },
+            { (attachedShell ?: shell).ensureChannel() },
+        )
+    }
     private val capabilities by lazy { DeviceCapabilities(appContext, host = attachedHost) }
     /** 实例持有锁；root 每次取最新的 SAF 工作区，避免切换工作区后用旧 root。 */
     private val vcs by lazy { WorkspaceVcs { workspaceRoot() } }
@@ -72,6 +101,16 @@ class DeviceTypertBridge(private val context: Context) {
     /** 必须在首次调用 [capabilities] 之前注入；宿主用它上报真实浏览器/提权状态。 */
     fun attachHost(host: LocalDshHost) {
         attachedHost = host
+    }
+
+    /** 注入后台任务注册表（与 job_* 工具共享同一实例），使任务历史（含重启后恢复的）可查。 */
+    fun attachJobs(provider: () -> JSONArray) {
+        jobsProvider = provider
+    }
+
+    /** 注入后台任务启动器（与 job_* 工具共享同一实例）。 */
+    fun attachJobStarter(starter: (String, String?) -> String) {
+        jobStarter = starter
     }
 
     fun supports(method: String): Boolean = method in SUPPORTED
@@ -111,7 +150,7 @@ class DeviceTypertBridge(private val context: Context) {
         "device.permission.request" -> permissionRequest(args)
         "device.admin.status" -> adminStatus()
         "device.admin.activate" -> adminActivate()
-        "computer_use.describe" -> computerDescribe()
+        "computer_use.describe" -> computerDescribe(args)
         "computer_use.click" -> computerClick(args)
         "computer_use.tap" -> computerTapXY(args)
         "computer_use.swipe" -> computerSwipeXY(args)
@@ -119,8 +158,17 @@ class DeviceTypertBridge(private val context: Context) {
         "computer_use.home" -> computerGlobal("home", AccessibilityService.GLOBAL_ACTION_HOME)
         "computer_use.back" -> computerGlobal("back", AccessibilityService.GLOBAL_ACTION_BACK)
         "device.screen.capture" -> screenCapture(args)
+        "device.image.info" -> imageInfo(args)
+        "device.image.transform" -> imageTransform(args)
+        "device.archive.list" -> archiveList(args)
+        "device.archive.extract" -> archiveExtract(args)
+        "device.runtime.status" -> nativeRuntime.status()
+        "device.runtime.install" -> if (args.optBoolean("toolchain")) toolchain.start() else nativeRuntime.ensureInstalled()
+        "device.runtime.exec" -> nativeRuntime.exec(
+            args.optString("command", ""), args.optInt("timeoutMs", 120_000))
         "host.describe" -> hostDescribe()
         "device.info" -> deviceInfo()
+        "device.path.resolve" -> pathResolve(args)
         // 工作区版本控制 / 索引：全部在 workspaceRoot() 的 canonical 边界内执行。
         "vcs.init" -> vcs.init()
         "vcs.status" -> vcs.status()
@@ -135,6 +183,15 @@ class DeviceTypertBridge(private val context: Context) {
         "index.build" -> workspaceIndex.build(args)
         "index.search" -> workspaceIndex.search(args)
         "index.status" -> workspaceIndex.status()
+        // 后台任务列表（D10：含重启后从落盘恢复的历史任务）。
+        "job.list" -> jobsProvider?.invoke() ?: JSONArray()
+        // 启动后台任务（D10：启动即落盘）。
+        "job.start" -> {
+            val command = args.optString("command", "").trim()
+            if (command.isEmpty()) fail("INVALID_ARGUMENT", "job.start 需要 command")
+            val starter = jobStarter ?: fail("UNAVAILABLE", "后台任务注册表未就绪")
+            JSONObject().put("ok", true).put("jobId", starter(command, args.optString("label").ifBlank { null }))
+        }
         // 插件市场索引源：Worker 侧的 WorkerMarketIndex 经同源 RPC 读写，带本机 token 门禁。
         "pluginMarket/getIndexes" -> JSONObject().put("sources", marketIndexes.list())
         "pluginMarket/setIndexes" -> marketIndexSet(args)
@@ -156,6 +213,68 @@ class DeviceTypertBridge(private val context: Context) {
             .put("absolutePath", file.absolutePath)
             .put("bytes", file.length())
     }
+
+    // ---- 图片与归档：Worker 的 sharp/未zip 能力在设备侧的真实实现 ----
+
+    /** args: {path} → 图片宽高、格式、alpha 与字节数。 */
+    private fun imageInfo(args: JSONObject): JSONObject {
+        val file = resolveWithin(optPath(args, "path"), workspaceRoot())
+        return try {
+            ImageTools.info(file)
+        } catch (e: Exception) {
+            fail("IMAGE_DECODE_FAILED", "读取图片元数据失败: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /** args: {path, ops?, format?, quality?, outPath?} → 转码结果。 */
+    private fun imageTransform(args: JSONObject): JSONObject {
+        val file = resolveWithin(optPath(args, "path"), workspaceRoot())
+        val out = args.optString("outPath", "").ifBlank { null }?.let { resolveWithin(it, workspaceRoot()) }
+        val format = args.optString("format", "png").ifBlank { "png" }
+        val quality = args.optInt("quality", 85)
+        var ops: JSONArray? = null
+        val raw = args.opt("ops")
+        if (raw is JSONArray) ops = raw
+        else if (raw is String && raw.isNotBlank()) ops = try { JSONArray(raw) } catch (_: Exception) { null }
+        return try {
+            ImageTools.transform(file, ops, format, quality, out)
+        } catch (e: Exception) {
+            fail("IMAGE_TRANSFORM_FAILED", "图片转码失败: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /** args: {path, limit?} → 归档条目清单。 */
+    private fun archiveList(args: JSONObject): JSONObject {
+        val file = resolveWithin(optPath(args, "path"), workspaceRoot())
+        return try {
+            ArchiveTools.list(file, args.optInt("limit", 2000))
+        } catch (e: Exception) {
+            fail("ARCHIVE_LIST_FAILED", "读取归档失败: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /** args: {path, dest?, entries?} → 解压结果；dest 缺省为归档同级同名目录。 */
+    private fun archiveExtract(args: JSONObject): JSONObject {
+        val file = resolveWithin(optPath(args, "path"), workspaceRoot())
+        val rawDest = args.optString("dest", "").ifBlank { null }
+        val dest = if (rawDest == null) {
+            val base = file.nameWithoutExtension.ifBlank { "${file.name}-out" }
+            File(file.parentFile, "$base-$basedTimeStamp")
+        } else resolveWithin(rawDest, workspaceRoot())
+        val entries: Collection<String>? = when (val raw = args.opt("entries")) {
+            is JSONArray -> (0 until raw.length()).mapNotNull { raw.optString(it, "").ifBlank { null } }
+            is String -> raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            else -> null
+        }
+        return try {
+            ArchiveTools.extract(file, dest, entries)
+        } catch (e: Exception) {
+            fail("ARCHIVE_EXTRACT_FAILED", "解压失败: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private val basedTimeStamp: String
+        get() = System.currentTimeMillis().toString()
 
     // ---- device.shell.exec ----
 
@@ -184,6 +303,8 @@ class DeviceTypertBridge(private val context: Context) {
             .put("stdout", out.text)
             .put("stderr", err.text)
             .put("backend", result.backend)
+            .apply { result.degraded?.let { put("degraded", it) } }
+            .apply { result.degradedCode?.let { put("degradedCode", it) } }
             .put("stdoutTruncated", out.truncated)
             .put("stderrTruncated", err.truncated)
             .put("stdoutBytes", out.bytes)
@@ -244,13 +365,14 @@ class DeviceTypertBridge(private val context: Context) {
             if (requested != null && requested.startsWith("/dsh/")) {
                 fail("WORKSPACE_NOT_FILE_BACKED", "SAF URI 工作区不支持 VFS 路径: $requested")
             }
-            if (requested != null && requested != rootUri && !requested.startsWith(rootUri + "/")) {
+            val rootRequest = requested == null || requested == "." || requested == rootUri
+            if (!rootRequest) {
+                if (requested!!.startsWith(rootUri + "/")) {
+                    // DirectoryPicker.list() 只会列举 tree URI 的根目录；若伪装成子目录列举
+                    // 会返回错误的条目，明确失败比静默返回错误内容安全。
+                    fail("UNSUPPORTED", "SAF（content://）工作区仅支持列根目录，不支持子路径: $requested")
+                }
                 fail("PATH_OUTSIDE_WORKSPACE", "路径越出 SAF 工作区: $requested")
-            }
-            if (requested != null && requested != rootUri) {
-                // DirectoryPicker.list() 只会列举 tree URI 的根目录；若伪装成子目录列举
-                // 会返回错误的条目，明确失败比静默返回错误内容安全。
-                fail("UNSUPPORTED", "SAF（content://）工作区仅支持列根目录，不支持子路径: $requested")
             }
             val entries = JSONArray()
             DirectoryPicker.list(rootUri).take(MAX_ENTRIES).forEach { entry ->
@@ -658,11 +780,22 @@ class DeviceTypertBridge(private val context: Context) {
 
     // ---- permission / admin ----
 
-    /** 复用 DeviceCapabilities；宿主已注入，wirelessAdb 再以真实 shell 后端覆盖为准。 */
+    /** 复用 DeviceCapabilities；shell 字段以**实测 uid/context** 为准，不再只看端口缓存。 */
     private fun permissionStatus(): JSONObject {
         val status = capabilities.status()
-        status.put("wirelessAdb", runCatching { shell.backend() == "adb-wireless" }.getOrDefault(false))
-        status.put("shellBackend", runCatching { shell.backend() }.getOrDefault("app-uid"))
+        // 宿主在线时 capabilities.status() 已完成一次强制实测，直接复用，避免双跑 shell。
+        if (attachedHost == null) {
+            val identity = runCatching { shell.identityStatus(refresh = true) }.getOrDefault(JSONObject())
+            val backend = identity.optString("shellBackend", "app-uid")
+            status.put("wirelessAdb", backend == "adb-wireless")
+            status.put("shellBackend", backend)
+            status.put("shellUid", identity.optInt("uid", android.os.Process.myUid()))
+            status.put("shellPrivileged", identity.optBoolean("privileged", false))
+            status.put("shellSelinuxContext", identity.optString("selinuxContext", ""))
+            status.put("shellDegraded", identity.optBoolean("degraded", false))
+            status.put("shellDegradedReason", identity.opt("degradedReason"))
+            status.put("shellDegradedCode", identity.opt("degradedCode"))
+        }
         return status
     }
 
@@ -672,7 +805,7 @@ class DeviceTypertBridge(private val context: Context) {
             .ifBlank { args.optString("permission", "") }
             .ifBlank { args.optString("name", "") }
             .ifBlank { fail("INVALID_ARGUMENT", "device.permission.request 需要 key/permission") }
-        if (key !in PERMISSION_KEYS) fail("INVALID_ARGUMENT", "未知权限键: $key")
+        if (key !in PERMISSION_KEYS) return fail("INVALID_ARGUMENT", "未知权限键: $key")
         return capabilities.request(key)
     }
 
@@ -726,11 +859,18 @@ class DeviceTypertBridge(private val context: Context) {
         return out
     }
 
-    /** → {ok,code,message,text,...}；失败时 text 保留旧的错误文本语义。 */
-    private fun computerDescribe(): JSONObject {
+    /**
+     * → {ok,code,message,text,...}。
+     * 默认只返回紧凑 text（156 节点时完整 snapshot 会让结果翻倍并触发截断）；
+     * 只有 args.snapshot=true 才附带结构化节点，供按 index 点击等精确操作使用。
+     */
+    private fun computerDescribe(args: JSONObject): JSONObject {
         val result = accessibility().describe()
+        val includeSnapshot = args.optBoolean("snapshot", false) || args.optBoolean("structured", false)
         return screenResult(result) {
             put("text", result.text ?: "读取屏幕失败：${result.code.value} ${result.message}")
+            if (!includeSnapshot) remove("snapshot")
+            put("snapshotIncluded", includeSnapshot && result.snapshot != null)
         }
     }
 
@@ -803,7 +943,8 @@ class DeviceTypertBridge(private val context: Context) {
     /** 上报 Android 平台、真实 shell 后端与 SAF 工作区。 */
     private fun hostDescribe(): JSONObject {
         val workspace = DirectoryPicker.selectedPath().orEmpty()
-        val backend = runCatching { shell.backend() }.getOrDefault("app-uid")
+        val identity = runCatching { shell.identityStatus() }.getOrDefault(JSONObject())
+        val backend = identity.optString("shellBackend", "app-uid")
         return JSONObject()
             .put("version", "0.0.1")
             .put("cwd", workspace.ifBlank { shell.appHome() })
@@ -814,6 +955,13 @@ class DeviceTypertBridge(private val context: Context) {
             .put("platform", "android")
             .put("variant", "dsh-android-local")
             .put("shellBackend", backend)
+            .put("shellUid", identity.optInt("uid", android.os.Process.myUid()))
+            .put("shellPrivileged", identity.optBoolean("privileged", false))
+            .put("shellMeasuredAtMs", identity.optLong("measuredAtMs", 0L))
+            .put("lastExecBackend", identity.optString("lastExecBackend", backend))
+            .put("lastExecAtMs", identity.optLong("lastExecAtMs", identity.optLong("measuredAtMs", 0L)))
+            .put("workspaceDevicePath", workspace.ifBlank { JSONObject.NULL })
+            .put("pathMapping", "/dsh/<workspace-alias> -> $workspace；/dsh/home|tmp|config|node_modules 为镜像 VFS，设备不可见")
             .put("deviceShell", true)
             .put("workspace", workspace)
     }
@@ -821,7 +969,8 @@ class DeviceTypertBridge(private val context: Context) {
     /** → Android 版本/ABI/工作区/设备管理员/无线调试等状态；不含任何密钥或凭据。 */
     private fun deviceInfo(): JSONObject {
         val workspace = DirectoryPicker.selectedPath()
-        val backend = runCatching { shell.backend() }.getOrDefault("app-uid")
+        val identity = runCatching { shell.identityStatus() }.getOrDefault(JSONObject())
+        val backend = identity.optString("shellBackend", "app-uid")
         val abis = JSONArray()
         Build.SUPPORTED_ABIS.forEach { abis.put(it) }
         val appVersion = runCatching {
@@ -849,6 +998,11 @@ class DeviceTypertBridge(private val context: Context) {
             .put("developerOptionsEnabled", safe { CapabilityManager.isDeveloperOptionsEnabled(appContext) })
             .put("wirelessDebuggingEnabled", safe { CapabilityManager.isWirelessDebuggingEnabled(appContext) })
             .put("shellBackend", backend)
+            .put("shellUid", identity.optInt("uid", android.os.Process.myUid()))
+            .put("shellMeasuredAtMs", identity.optLong("measuredAtMs", 0L))
+            .put("lastExecBackend", identity.optString("lastExecBackend", backend))
+            .put("lastExecUid", identity.optInt("lastExecUid", identity.optInt("uid", android.os.Process.myUid())))
+            .put("lastExecAtMs", identity.optLong("lastExecAtMs", identity.optLong("measuredAtMs", 0L)))
             .put("wirelessAdbConnected", backend == "adb-wireless")
             .put("accessibility", safe { AccessibilityState.isUsable(appContext) })
     }
@@ -880,6 +1034,81 @@ class DeviceTypertBridge(private val context: Context) {
 
     // ---- 工作区边界 ----
 
+    /**
+     * VFS 路径 ↔ Android 真实路径映射。
+     *
+     * DSH 有两套可见域：`/dsh/<workspace>`（如 /dsh/mods、/dsh/workspace）
+     * 经 SAF 落到真实目录（如 /storage/emulated/0/mods）；而 `/dsh/home`、
+     * `/dsh/tmp`、`/dsh/config`、`/dsh/node_modules` 是**镜像内 VFS**，
+     * 只存在于 worker 持久化文件里，设备 shell/SAF 工具天然看不到。
+     * 以前越界只报「路径越出 SAF 工作区」，模型会误以为文件不存在。
+     */
+    private fun pathResolve(args: JSONObject): JSONObject {
+        val raw = args.optString("path", "").trim()
+        if (raw.isEmpty()) fail("INVALID_ARGUMENT", "device.path.resolve 需要 path")
+        val workspace = runCatching { workspaceRoot() }.getOrNull()
+        val relative = DeviceWorkspacePaths.workspaceRelative(raw)
+        val imageRoot = DeviceWorkspacePaths.imageRoot(raw)
+        val isAbsolute = raw.startsWith("/") || WINDOWS_DRIVE.matches(raw)
+        // F6：相对路径先按工作区根归一化再判定；绝对路径若落在工作区内也应识别为
+        // workspace（文件工具可见），而不是一律 unknown/device-absolute。
+        if (workspace != null && (relative != null || !isAbsolute)) {
+            val rel = relative ?: raw
+            val target = try {
+                if (rel.isEmpty() || rel == ".") workspace else File(workspace, rel).canonicalFile
+            } catch (e: Exception) {
+                fail("PATH_INVALID", "无法解析路径 $raw: ${e.message}")
+            }
+            val inside = isInside(target, workspace)
+            return JSONObject()
+                .put("vfsPath", raw)
+                .put("kind", if (inside) "workspace" else "outside-workspace")
+                .put("devicePath", target.absolutePath)
+                .put("workspaceRoot", workspace.absolutePath)
+                .put("visibleToDeviceShell", inside)
+                .put("visibleToFileTools", inside)
+                .put("hint", if (inside) null else "路径穿越到工作区外，文件工具拒绝访问")
+        }
+        if (imageRoot != null) {
+            return JSONObject()
+                .put("vfsPath", raw)
+                .put("kind", "image-vfs")
+                .put("imageRoot", imageRoot)
+                .put("devicePath", JSONObject.NULL)
+                .put("workspaceRoot", workspace?.absolutePath ?: JSONObject.NULL)
+                .put("visibleToDeviceShell", false)
+                .put("visibleToFileTools", false)
+                .put("hint", "该路径属于 DSH 镜像 VFS（$imageRoot），不会自动同步到 Android 文件系统。" +
+                    "设备 shell 与 device.fs.* 看不到它；如需用设备工具处理，先把文件复制到" +
+                    "工作区（read 读取内容后 write 到 /dsh/workspace/...）。附件原始字节还可通过" +
+                    " read 的 binary 结果或会话附件对象获取。")
+        }
+        if (workspace != null && isAbsolute) {
+            val target = try { File(raw).canonicalFile } catch (e: Exception) { null }
+            if (target != null && isInside(target, workspace)) {
+                return JSONObject()
+                    .put("vfsPath", raw)
+                    .put("kind", "workspace")
+                    .put("devicePath", target.absolutePath)
+                    .put("workspaceRoot", workspace.absolutePath)
+                    .put("visibleToDeviceShell", true)
+                    .put("visibleToFileTools", true)
+                    .put("hint", null)
+            }
+        }
+        return JSONObject()
+            .put("vfsPath", raw)
+            .put("kind", if (raw.startsWith("/storage/") || raw.startsWith("/data/")) "device-absolute" else "unknown")
+            .put("devicePath", raw)
+            .put("workspaceRoot", workspace?.absolutePath ?: JSONObject.NULL)
+            .put("visibleToDeviceShell", true)
+            .put("visibleToFileTools", false)
+            .put("hint", if (workspace != null && !isInside(File(raw), workspace))
+                "这是设备真实路径，但不在当前 SAF 工作区内：文件工具不可见；" +
+                    "提权 shell（adb-wireless）可读，app-uid 仅能读应用可访问的公共目录。"
+            else null)
+    }
+
     private fun workspaceRoot(): File {
         val selected = DirectoryPicker.selectedPath()?.trim()
             ?: fail("WORKSPACE_NOT_SELECTED", "尚未选择工作区，请先在设置中选择设备文件夹")
@@ -906,7 +1135,7 @@ class DeviceTypertBridge(private val context: Context) {
         }
         val resolved = canonical(candidate.absolutePath)
         if (!isInside(resolved, root)) {
-            fail("PATH_OUTSIDE_WORKSPACE", "路径越出 SAF 工作区: $raw")
+            fail("PATH_OUTSIDE_WORKSPACE", DeviceWorkspacePaths.outsideWorkspaceMessage(raw))
         }
         return resolved
     }
@@ -997,9 +1226,13 @@ class DeviceTypertBridge(private val context: Context) {
             "computer_use.describe", "computer_use.click", "computer_use.input",
             "computer_use.tap", "computer_use.swipe",
             "computer_use.home", "computer_use.back", "device.screen.capture",
-            "host.describe", "device.info",
+            "device.image.info", "device.image.transform",
+            "device.archive.list", "device.archive.extract",
+            "device.runtime.status", "device.runtime.install", "device.runtime.exec",
+            "host.describe", "device.info", "device.path.resolve",
             "vcs.init", "vcs.status", "vcs.commit", "vcs.diff", "vcs.log", "vcs.restore",
             "index.build", "index.search", "index.status",
+            "job.list", "job.start",
             "pluginMarket/getIndexes", "pluginMarket/setIndexes",
         )
         private val WINDOWS_DRIVE = Regex("^[A-Za-z]:[\\\\/].*")

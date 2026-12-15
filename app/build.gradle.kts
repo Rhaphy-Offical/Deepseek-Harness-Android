@@ -12,8 +12,8 @@ android {
         applicationId = "ai.deepseek.dsh.android"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_HOST_URL", "\"http://127.0.0.1:3080\"")
     }
@@ -64,6 +64,11 @@ android {
     }
     packaging {
         resources.excludes += setOf("META-INF/*")
+        // app-uid 原生运行时：node/python 以 lib*.so 打进 jniLibs，系统安装时解压到
+        // nativeLibraryDir（0755 / apk_data_file，untrusted_app 可 exec——Android 10+
+        // W^X 只禁 app_data_file）。默认的 useLegacyPackaging=false 会让库留在 APK 内
+        // 不落盘，exec 就无从谈起，必须强制解压。
+        jniLibs { useLegacyPackaging = true }
     }
     androidResources {
         // VFS 镜像必须是原始 gzip 字节；aapt 默认会解压 .gz 并改名，导致 Worker 加载失败。

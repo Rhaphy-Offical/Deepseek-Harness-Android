@@ -145,6 +145,17 @@
             </intent-filter>
         </receiver>
 
+        <!-- D17：通知动作/回复的接收器。必须在 Manifest 静态注册：
+             进程被杀或尚未启动时，用户点击动作按钮拉起的是新进程，
+             只靠进程内动态注册会静默收不到广播，用户回复直接丢失。 -->
+        <receiver
+            android:name=".bridge.NotifyReplyReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="ai.deepseek.dsh.android.NOTIFY_REPLY" />
+            </intent-filter>
+        </receiver>
+
         <receiver
             android:name=".bridge.DshDeviceAdminReceiver"
             android:description="@string/device_admin_description"

@@ -3,6 +3,7 @@ package ai.deepseek.dsh.android.bridge
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Path
@@ -1348,6 +1349,28 @@ class DshAccessibilityService : AccessibilityService() {
 
         /** 服务实例是否真正连接（settings 中已启用但服务 crashed 时会返回 false）。 */
         fun isConnected(): Boolean = instance != null
+
+        /**
+         * 本服务是否曾经真正连接过（用户确实手动开启过）。
+         *
+         * 用于区分两种「不在启用列表里」：
+         *  - 从未开启过 → 用户的选择，代码不应擅自开启；
+         *  - 曾开启过但被系统摘掉（如 APK 覆盖安装后 system_server 打印
+         *    `Ignoring non-encryption-aware service` 并清空启用项）→ 应自愈。
+         */
+        fun wasEverConnected(context: Context): Boolean {
+            val p = context.getSharedPreferences(DIAG_PREFS, Context.MODE_PRIVATE)
+            return p.getInt(K_CONNECT_COUNT, 0) > 0
+        }
+
+        /**
+         * 本服务在 `enabled_accessibility_services` 里使用的组件名。
+         * 系统保存的是短横线形式（flattenToShortString），写回时必须用同名，
+         * 否则设置项里会多出一条无效记录。
+         */
+        fun serviceComponentShort(context: Context): String = runCatching {
+            ComponentName(context.packageName, DshAccessibilityService::class.java.name).flattenToShortString()
+        }.getOrDefault("")
 
         private fun noteConnect(context: Context) {
             try {

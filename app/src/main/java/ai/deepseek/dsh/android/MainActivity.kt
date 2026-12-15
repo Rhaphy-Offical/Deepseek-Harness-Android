@@ -67,8 +67,69 @@ class MainActivity : AppCompatActivity() {
     private var previewCredentialInFlight = false
 
     private val fileChooser = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        filePathCallback?.onReceiveValue(uris.toTypedArray())
+        val urisArray = uris.toTypedArray()
+        // 页面侧的宿主路径桥按文件名回查真实路径；这里先把这次选择登记进去。
+        publishPickedPaths(urisArray)
+        filePathCallback?.onReceiveValue(urisArray)
         filePathCallback = null
+    }
+
+    /**
+     * 把系统文件选择器返回的 Uri 换算成可用的文件路径，交给页面的宿主路径桥。
+     *
+     * 只登记「工具真的能读到」的路径：必须是当前 SAF 工作区之下的普通文件。
+     * 工作区之外的文件不登记（页面按空路径处理，走上传通道），这样既不会伪造一个
+     * 读不出来的路径，也不会让工具侧收到必然被 PATH_OUTSIDE_WORKSPACE 拒绝的绝对路径。
+     */
+    private fun publishPickedPaths(uris: Array<Uri>) {
+        val root = ai.deepseek.dsh.android.host.DirectoryPicker.selectedPath()
+            ?.takeIf { it.isNotBlank() && !it.startsWith("content://") }
+            ?.let { runCatching { java.io.File(it).canonicalPath }.getOrNull() }
+        val map = JSONObject()
+        for (uri in uris) {
+            val name = queryDisplayName(uri) ?: continue
+            val path = resolvePickedFilePath(uri) ?: continue
+            val canonical = runCatching { java.io.File(path).canonicalPath }.getOrNull() ?: continue
+            val inside = root != null &&
+                (canonical == root || canonical.startsWith(root + java.io.File.separator))
+            if (!inside) continue
+            if (!runCatching { java.io.File(canonical).isFile }.getOrDefault(false)) continue
+            map.put(name, canonical)
+        }
+        if (map.length() == 0) return
+        val expression = "(function(){window.__DSH_PICKED_PATHS__=Object.assign({},window.__DSH_PICKED_PATHS__||{}," +
+            map.toString() + ");})()"
+        runCatching { binding.webView.evaluateJavascript(expression, null) }
+    }
+
+    /** 通过 DocumentsProvider 读出被选文件的显示名；失败返回 null。 */
+    private fun queryDisplayName(uri: Uri): String? = try {
+        contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+            ?.takeIf { it.isNotBlank() }
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * 把被选文件解析成绝对路径。
+     *
+     * 主存储（externalstorage documents provider）下 document id 就是相对路径，
+     * 可以还原成 /storage/emulated/0/... 的真实文件路径；其它 provider 保留 Uri 形式，
+     * 页面据此知道该文件只能走上传通道而不能当宿主路径引用。
+     */
+    private fun resolvePickedFilePath(uri: Uri): String? = try {
+        val authority = uri.authority.orEmpty()
+        if (authority == "com.android.externalstorage.documents") {
+            val docId = android.provider.DocumentsContract.getDocumentId(uri) ?: return null
+            if (docId.startsWith("primary:")) {
+                "/storage/emulated/0/" + docId.removePrefix("primary:").trimStart('/')
+            } else null
+        } else null
+    } catch (e: Exception) {
+        null
     }
 
     /** Android 工作区：系统文件夹选择器（SAF），结果交给 DirectoryPicker 持久化。 */
@@ -497,6 +558,16 @@ class MainActivity : AppCompatActivity() {
         // 常量字段，编译期直接失败。内容与注入顺序与拆分前完全一致。
         private const val INJECT_BRIDGE_JS_A = """
             (function(){
+              // Promise.withResolvers 在 Chrome 119 才可用；旧 WebView 缺失时
+              // __DSH_BOOT_READY__ 会建不出来，boot 失败恢复层静默不挂载，
+              // 页面只剩 "Failed to load plugins"（探测报告的静默降级点）。
+              if (!Promise.withResolvers) {
+                Promise.withResolvers = function () {
+                  var resolve, reject;
+                  var promise = new Promise(function (res, rej) { resolve = res; reject = rej; });
+                  return { promise: promise, resolve: resolve, reject: reject };
+                };
+              }
               // 设置页注入开关：__DSH_DISABLE_SETTINGS_PANELS__ === true 时禁用本脚本的
               // 权限/内置插件/关于三个内嵌面板；未设置（默认）即按原生 tab + 注入面板工作。
               // 不在此处写标记，外部 document-start 设置的 true 才能作为 kill switch 生效。
@@ -537,9 +608,19 @@ class MainActivity : AppCompatActivity() {
                 var lastSignature = '';
                 var lastPushAt = 0;
                 var inFlight = false;
+                // 流式跟踪：DOM 快循环自己的签名、尾部最近变化时间与循环句柄。
+                var lastDomSignature = '';
+                var lastTailChangeAt = 0;
+                var fastTimer = null;
                 var MAX_MESSAGES = 40;
                 var MAX_CHARS = 1200;
                 function rpc(method, payload) {
+                  // floatwindow.* 是原生悬浮窗功能：直连 DesktopBridge。
+                  // Worker 的 /api/ 没有注册这些方法（实测 404 not found），
+                  // 走 Worker 会导致待发消息永远无人取走。
+                  if (method.indexOf('floatwindow.') === 0) {
+                    return post(method, payload || {});
+                  }
                   var t = window.__DSH_TRANSPORT__;
                   if (!t || typeof t.fetch !== 'function') return Promise.resolve(null);
                   return t.fetch('/api/' + method, {
@@ -667,12 +748,13 @@ class MainActivity : AppCompatActivity() {
                   }
                   return out;
                 }
-                function readDomMessages() {
+                function readDomMessages(tailCap) {
                   var out = [];
                   var nodes = document.querySelectorAll('[data-chat-flow-kind]');
                   for (var i = 0; i < nodes.length; i++) {
                     var n = nodes[i];
                     var kind = n.getAttribute('data-chat-flow-kind');
+                    var part = n.getAttribute('data-chat-group-part');
                     var role = null;
                     var text = '';
                     var thinking = '';
@@ -680,52 +762,111 @@ class MainActivity : AppCompatActivity() {
                       role = 'user';
                       var u = n.querySelector('[data-slot="conversation.user.text.node"]');
                       text = u ? (u.textContent || '').trim() : (n.textContent || '').replace(/\d{1,2}月\d{1,2}日.*$/, '').trim();
-                    } else if (kind === 'assistant-step' && n.getAttribute('data-chat-group-part') === 'response') {
+                    } else if (kind === 'assistant-step' && part === 'reasoning') {
+                      // 思维链是独立的 assistant-step（data-chat-group-part="reasoning"），
+                      // 之前只读 "response" 分组，于是 Think 行永远进不了悬浮窗。
                       role = 'assistant';
                       thinking = readDomThinking(n);
-                      text = (n.textContent || '').trim();
-                      if (thinking) {
-                        // Think 行本身已在 textContent 中，去掉一次避免正文重复整段思维链。
-                        var at = text.indexOf(thinking);
-                        if (at >= 0) text = (text.slice(0, at) + ' ' + text.slice(at + thinking.length)).replace(/\s+/g, ' ').trim();
+                      // 折叠状态下只有摘要行；摘要本身也是思维链内容。
+                      if (!thinking) {
+                        var sum = n.querySelector('[class*="summary"]');
+                        thinking = sum ? (sum.textContent || '').trim() : '';
                       }
+                    } else if (kind === 'assistant-step' && part === 'response') {
+                      role = 'assistant';
+                      text = (n.textContent || '').trim();
                     } else if (kind === 'turn-error') {
                       role = 'assistant';
                       text = (n.textContent || '').trim().slice(0, 300);
                     }
                     if (role && (text || thinking)) {
-                      out.push({
-                        role: role,
-                        text: text.slice(0, MAX_CHARS),
-                        thinking: thinking.slice(0, MAX_CHARS)
-                      });
+                      out.push({ role: role, text: text, thinking: thinking });
                     }
+                  }
+                  // 截断放在读取之后：末条消息用 tailCap（流式快循环传大值，长回复
+                  // 增长期间签名持续变化），其余消息维持常规上限控制桥负载。
+                  for (var j = 0; j < out.length; j++) {
+                    var cap = j === out.length - 1 ? (tailCap || MAX_CHARS) : MAX_CHARS;
+                    out[j].text = out[j].text.slice(0, cap);
+                    out[j].thinking = out[j].thinking.slice(0, cap);
                   }
                   return out.slice(-MAX_MESSAGES);
                 }
                 // 必须投递到 DSHA 前台当前会话：直接用页面自己的输入框与发送按钮，
                 // 不调用 session.create / session.prompt（后者会写进另一个会话）。
-                function domSend(text) {
+                // 编辑器是受控富文本框架（Lexical/Slate 类），不读 DOM textContent——
+                // 手塞内容会在 React 重渲染时被清空；必须走原生编辑命令
+                // execCommand('insertText') 触发 beforeinput/input 完整输入管道。
+                // 回执在发送按钮真正点下（或确认失败）后才发，绝不虚报已发送。
+                function domSend(text, onDone) {
+                  var ed = null;
                   try {
-                    var ed = document.querySelector('[role="textbox"]') || document.querySelector('[contenteditable="true"]');
-                    if (!ed) return false;
-                    ed.focus();
-                    ed.textContent = text;
-                    ed.dispatchEvent(new InputEvent('input', {
-                      bubbles: true, inputType: 'insertText', data: text,
-                    }));
-                    // React 受控输入框需要一帧才更新 state；过早点击会仍用旧草稿。
-                    setTimeout(function () {
-                      var b = Array.from(document.querySelectorAll('button'))
+                    ed = document.querySelector('[role="textbox"]') || document.querySelector('[contenteditable="true"]');
+                  } catch (e) {}
+                  if (!ed) { if (onDone) onDone(false); return; }
+                  try { ed.focus(); } catch (e) {}
+                  try {
+                    var sel = window.getSelection();
+                    var range = document.createRange();
+                    range.selectNodeContents(ed);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                    document.execCommand('insertText', false, text);
+                  } catch (e) {}
+                  // 编辑器更新内部 state 后发送按钮才可用；轮询等待而不是盲等固定
+                  // 毫秒数，按钮一直不可点说明内容未被编辑器接受，如实回执失败。
+                  var tries = 0;
+                  var timer = setInterval(function () {
+                    tries++;
+                    var b = null;
+                    try {
+                      b = Array.from(document.querySelectorAll('button'))
                         .find(function (x) { return (x.getAttribute('aria-label') || '').includes('发送消息'); });
-                      if (b && !b.disabled) b.click();
-                    }, 400);
-                    return true;
-                  } catch (e) { return false; }
+                    } catch (e) {}
+                    if (b && !b.disabled) {
+                      clearInterval(timer);
+                      try { b.click(); } catch (e) {}
+                      if (onDone) onDone(true);
+                    } else if (tries >= 15) {
+                      clearInterval(timer);
+                      if (onDone) onDone(false);
+                    }
+                  }, 200);
                 }
                 function submitPending(pending) {
-                  var sent = domSend(pending.text);
-                  rpc('floatwindow.promptAck', { id: pending.id, sent: sent });
+                  domSend(pending.text, function (sent) {
+                    rpc('floatwindow.promptAck', { id: pending.id, sent: sent });
+                  });
+                }
+                // 流式快循环：running 或尾部增长期间只读页面 DOM（零 RPC），~450ms
+                // 一拍推送增量快照；连续 5 拍无变化（约 2.2s）即停止并做一次全量
+                // 校准，空闲恢复 2s 全量节奏。
+                function pushDomOnly() {
+                  if (!activeSid) return false;
+                  var messages = readDomMessages(4000);
+                  if (!messages.length) return false;
+                  var tail = messages[messages.length - 1];
+                  var sig = messages.length + '|' + tail.role + '|' +
+                    tail.text.slice(-100) + '|' + (tail.thinking || '').slice(-100);
+                  if (sig === lastDomSignature) return false;
+                  lastDomSignature = sig;
+                  post('floatwindow.session', {
+                    sessionId: activeSid, title: lastTitle, running: true,
+                    messages: messages, ts: Date.now(),
+                  }).catch(function () {});
+                  return true;
+                }
+                function startFastLoop() {
+                  if (fastTimer) return;
+                  var idleBeats = 0;
+                  fastTimer = setInterval(function () {
+                    if (pushDomOnly()) idleBeats = 0; else idleBeats++;
+                    if (idleBeats >= 5) {
+                      clearInterval(fastTimer);
+                      fastTimer = null;
+                      pushSnapshot();
+                    }
+                  }, 450);
                 }
                 function pushSnapshot() {
                   // 会话归属以 DSHA 页面当前会话为准，绝不自行创建会话。
@@ -762,11 +903,14 @@ class MainActivity : AppCompatActivity() {
                     if (!messages.length) messages = readDomMessages();
                     var tailSeq = events.length ? (events[events.length - 1].event || {}).seq || 0 : 0;
                     var tail = messages.length ? messages[messages.length - 1] : null;
-                    var tailText = tail ? tail.text.slice(0, 60) : '';
-                    var tailThinking = tail && tail.thinking ? tail.thinking.slice(0, 60) : '';
+                    // 签名取尾部后缀而非前缀：流式增长发生在末尾，前缀在超过
+                    // 60 字符后就冻结，会导致推送被误判为无变化。
+                    var tailText = tail ? tail.text.slice(-60) : '';
+                    var tailThinking = tail && tail.thinking ? tail.thinking.slice(-60) : '';
                     // 思维链流式增长也要触发推送，否则悬浮窗只在最终答案落库后刷新。
                     var signature = activeSid + '|' + tailSeq + '|' + messages.length + '|' + tailText + '|' + tailThinking;
                     var now = Date.now();
+                    if (signature !== lastSignature) lastTailChangeAt = now;
                     if (signature !== lastSignature || now - lastPushAt > 6000) {
                       lastSignature = signature;
                       lastPushAt = now;
@@ -775,7 +919,14 @@ class MainActivity : AppCompatActivity() {
                         messages: messages, style: readStyleTokens(), ts: now,
                       }).catch(function () {});
                     }
-                    var pending = results[2] && results[2].result && results[2].result.value;
+                    // 流式中启动 DOM 快循环：running 标志不可靠时，尾部 8s 内
+                    // 变过也视为仍在流式；两条循环互不干扰（快循环零 RPC）。
+                    if (running || now - lastTailChangeAt < 8000) startFastLoop();
+                    // floatwindow.* 直连 DesktopBridge，resolve 的是裸 payload；
+                    // session.* 走 Worker，包在 {result:{value}} 信封里。两种都兼容。
+                    var pendingRaw = results[2];
+                    var pending = (pendingRaw && pendingRaw.result && pendingRaw.result.value)
+                      ? pendingRaw.result.value : pendingRaw;
                     if (pending && pending.pending && pending.text) submitPending(pending);
                   }).catch(function () { inFlight = false; });
                 }
@@ -846,12 +997,55 @@ class MainActivity : AppCompatActivity() {
                 window.__DSH_NATIVE_EVENT_QUEUE__ = [];
                 for (var qi = 0; qi < queued.length; qi++) window.__DSH_NATIVE_DISPATCH__(queued[qi]);
               } catch (e) { console.error(e); }
+
+        """
+
+        /**
+         * 桥接脚本第二段：dshDesktop 契约（fileActions / browser / keyboard / updates ...）。
+         * 拆成三段在运行时拼接：Kotlin 会把单个超长 const 折成 JVM 64KB UTF-8 常量字段，
+         * 编译期直接失败（ByteVector.encodeUtf8）。内容与注入顺序与拆分前完全一致。
+         */
+        private const val INJECT_BRIDGE_JS_A2 = """
               function unsupported(name, value){ return async () => (value !== undefined ? value : { unsupported: true, name }); }
               const listeners = { shortcuts: new Set(), updates: new Set(), channel: new Set() };
               window.dshDesktop = {
                 protocolVersion: 1,
                 fileActions: {
-                  save: (request) => post('file.save', request),
+                  // DSH 原生文件菜单（长按文件/图片 → 另存为…、下载）最终落到这里。
+                  // 上游 BrowserFileActions 在 source.read 存在时给的是 blob: URL，
+                  // 原生 DownloadManager 只认 http/https，data: 之外的协议会直接抛
+                  // Java 异常 —— 表现为「另存为点了没反应」。这里按来源分流：
+                  //   blob:/data: → 页面读出字节，以 base64 交给原生（原生再走 SAF 另存为）；
+                  //   http(s)     → 原生自己取（同源时带本机 token），避免页面 CORS 与大文件 base64。
+                  save: async (request) => {
+                    const req = request || {};
+                    const mode = req.mode === 'saveAs' ? 'saveAs' : 'download';
+                    const url = String(req.url || '');
+                    const base = { mode: mode, url: url };
+                    if (req.name !== undefined) base.name = req.name;
+                    if (req.mediaType !== undefined) base.mediaType = req.mediaType;
+                    if (url.startsWith('blob:') || url.startsWith('data:')) {
+                      const response = await fetch(url);
+                      if (!response.ok) throw new Error('Original file unavailable');
+                      const bytes = new Uint8Array(await response.arrayBuffer());
+                      if (bytes.byteLength > 96 * 1024 * 1024) throw new Error('File too large to save on device');
+                      let binary = '';
+                      const CHUNK = 0x8000;
+                      for (let i = 0; i < bytes.length; i += CHUNK) {
+                        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+                      }
+                      base.bytesBase64 = btoa(binary);
+                      return post('file.save', base);
+                    }
+                    const headers = {};
+                    try {
+                      if (new URL(url).origin === location.origin && window.__DSH_LOCAL_TOKEN__) {
+                        headers['X-Dsh-Local-Token'] = window.__DSH_LOCAL_TOKEN__;
+                      }
+                    } catch (e) {}
+                    base.headers = headers;
+                    return post('file.save', base);
+                  },
                   readClipboardImage: (url) => post('clipboard.readImage', {url}).then(r => {
                     if (!r || !r.bytesBase64) return { bytes: new Uint8Array(), mediaType: '' };
                     const bin = atob(r.bytesBase64); const bytes = new Uint8Array(bin.length);
@@ -875,7 +1069,12 @@ class MainActivity : AppCompatActivity() {
                 openExternal: (url)=>post('open.external',{url:String(url)})
               };
               window.__DSH_DIRECTORY_PICKER__ = { pick: () => post('directory.pick',{}).then(r => r && r.path ? r.path : null) };
-              window.__DSH_HOST_PATHS__ = { pathFor: () => '/storage/emulated/0' };
+              // 宿主路径桥：把「用户在系统文件选择器里选中的那个文件」的真实路径交回页面。
+              // 之前这里恒定返回 /storage/emulated/0，导致任何被选中的文件都被当成
+              // 共享存储根目录本身：relativizeToCwd 得到空相对路径，引用变成目录名，
+              // 侧栏文件/会话标题出现 "@/storage/emulated/0"，工具再按该路径读文件必然 not found。
+              // 现在由原生把本次选择的确切文件路径登记进来，页面按 name 查回。
+              window.__DSH_HOST_PATHS__ = { pathFor: (file) => (file && file.name ? window.__DSH_PICKED_PATHS__ && window.__DSH_PICKED_PATHS__[file.name] : '') || '' };
               window.__DSH_LOCALE__ = {
                 read: () => post('boot.ready.get',{}).then(r => ({
                   languages: (r && Array.isArray(r.languages) && r.languages.length) ? r.languages : [navigator.language || 'zh-CN'],
@@ -2153,6 +2352,6 @@ class MainActivity : AppCompatActivity() {
             })();
         """
 
-        val INJECT_BRIDGE_JS: String by lazy { INJECT_BRIDGE_JS_A + INJECT_BRIDGE_JS_B }
+        val INJECT_BRIDGE_JS: String by lazy { INJECT_BRIDGE_JS_A + INJECT_BRIDGE_JS_A2 + INJECT_BRIDGE_JS_B }
     }
 }

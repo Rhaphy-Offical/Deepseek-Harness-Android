@@ -98,6 +98,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-dsha.ps1 -Artifacts
 
 产物：`android/app/build/outputs/apk/debug/app-debug.apk`。
 
+## 大体积运行时资产
+
+`app/src/main/assets/runtime.tar`（app-UID 回退通道使用的 CPython/Node 运行时）通过 **Git LFS** 存储。克隆后请安装 [Git LFS](https://git-lfs.com/) 并执行 `git lfs pull`；Release 中的 APK 已内置该资产。
+
 ## 安装
 
 ```bash

@@ -67,6 +67,12 @@ class DeviceCapabilities(
     /** {accessibility,deviceAdmin,storage,notifications,camera,microphone,overlay,installUnknown,wirelessAdb} */
     fun status(): JSONObject {
         fun safe(block: () -> Boolean): Boolean = try { block() } catch (e: Exception) { false }
+        // shell 身份实测一次（30s TTL 缓存）：wirelessAdb/shellBackend/uid 同源，
+        // 避免「端口还在 → 声称 uid 2000，实际 exec 已是 app-uid」的静默撒谎。
+        val identity = runCatching { host?.shellIdentity() }.getOrNull()
+        val actualBackend = identity?.optString("shellBackend")
+            ?: (if (host != null) "app-uid" else "app-uid")
+        val privileged = identity?.optBoolean("privileged") ?: false
         return JSONObject()
             .put("accessibility", safe { AccessibilityState.isUsable(context) })
             .put("deviceAdmin", safe { CapabilityManager.isDeviceAdminActive(context) })
@@ -104,17 +110,39 @@ class DeviceCapabilities(
             .put("browserScreenshot", safe { host != null })
             .put("overlay", safe { Settings.canDrawOverlays(context) })
             .put("installUnknown", safe { context.packageManager.canRequestPackageInstalls() })
-            .put("wirelessAdb", safe { host?.hasPrivilegedChannel() == true })
+            .put("wirelessAdb", privileged)
             // dshctl 把 wirelessPairing 当一等权限键；没有这个字段时 status 恒为 false。
             .put("wirelessPairing", safe { CapabilityManager.isWirelessDebuggingEnabled(context) })
-            .put("shellBackend", host?.shellBackend() ?: "app-uid")
+            .put("shellBackend", actualBackend)
+            .put("shellUid", identity?.optInt("uid", android.os.Process.myUid()) ?: android.os.Process.myUid())
+            .put("shellPrivileged", privileged)
+            .put("shellSelinuxContext", identity?.optString("selinuxContext", "") ?: "")
+            .put("shellDegraded", identity?.optBoolean("degraded", false) ?: false)
+            .put("shellDegradedReason", identity?.opt("degradedReason"))
+            .put("shellDegradedCode", identity?.opt("degradedCode"))
+            // F1：附实测时间与「最后一次实际执行」的 backend/uid，状态不再是没有时间戳的乐观快照。
+            .put("shellMeasuredAtMs", identity?.optLong("measuredAtMs", 0L) ?: 0L)
+            .put("lastExecBackend", identity?.optString("lastExecBackend", actualBackend) ?: actualBackend)
+            .put("lastExecUid", identity?.optInt("lastExecUid", identity?.optInt("uid", android.os.Process.myUid()) ?: android.os.Process.myUid()) ?: android.os.Process.myUid())
+            .put("lastExecAtMs", identity?.optLong("lastExecAtMs", 0L) ?: 0L)
+            .put("wirelessAdbConnected", actualBackend == "adb-wireless")
             // 附加诊断字段：设置面板可直接展示「为什么不可用」，且每次调用都是实时查询。
+            // D8：无障碍原本只有 accessibilityEnabled / accessibilityConnected 两个含义暧昧的字段，
+            // 「系统总开关关着」和「服务没在列表里」会被混为一谈。这里拆成三个独立布尔值：
+            //   accessibilityMasterSwitchOn —— 系统无障碍总开关是否打开
+            //   accessibilityServiceListed  —— 本服务是否出现在已启用服务列表里
+            //   accessibilityServiceConnected —— 服务实例是否真正连上（enabled 但 crashed 时为 false）
+            // accessibility 仍是三者的合取，表示「现在能不能用 computer_use」。
+            .put("accessibilityMasterSwitchOn", safe { AccessibilityState.isMasterEnabled(context) })
+            .put("accessibilityServiceListed", safe { AccessibilityState.isEnabledInSettings(context) })
+            .put("accessibilityServiceConnected", safe { AccessibilityState.isConnected() })
+            // 旧键名保留，语义改为「服务在列表里」，与 accessibilityServiceListed 同源。
             .put("accessibilityEnabled", safe { AccessibilityState.isEnabledInSettings(context) })
             .put("accessibilityConnected", safe { AccessibilityState.isConnected() })
             .put("wirelessAdbEnabled", safe { CapabilityManager.isWirelessDebuggingEnabled(context) })
             .put("developerOptions", safe { CapabilityManager.isDeveloperOptionsEnabled(context) })
-            .put("wirelessAdbReason", if (host?.hasPrivilegedChannel() == true) {
-                "无线调试提权通道已建立（uid 2000，adb-wireless）"
+            .put("wirelessAdbReason", if (privileged) {
+                "无线调试提权通道已建立（uid 2000，adb-wireless，已实测）"
             } else {
                 try { CapabilityManager.wirelessAdbDiagnostic(context) } catch (e: Exception) { "" }
             })
@@ -123,7 +151,7 @@ class DeviceCapabilities(
     /**
      * 申请权限：camera/microphone 走注入的运行时权限请求器（异步，pending=true），
      * 其余权限交给 CapabilityManager 拉起系统设置/授权页面。
-     * 返回 {ok, pending, key}。
+     * 返回 {ok, pending, key}；失败时额外带 error{code,message} 说明「为什么没进入 pending」。
      */
     fun request(key: String): JSONObject {
         if (key == "wirelessPairing" || key == "wirelessAdb") {
@@ -135,6 +163,13 @@ class DeviceCapabilities(
             // 通知栏配对入口；权限被拒时宿主会给出可见 Toast，不能谎报成功。
             val ok = host?.showWirelessPairDialog() == true
             return JSONObject().put("ok", ok).put("pending", ok).put("key", key)
+                .apply {
+                    if (!ok) put(
+                        "error", JSONObject()
+                            .put("code", "PERMISSION_REQUEST_NOT_PENDING")
+                            .put("message", "未能拉起无线调试配对入口：宿主拒绝了配对请求（请确认已授予通知权限与悬浮窗权限）"),
+                    )
+                }
         }
         if (key == "camera" || key == "microphone" || key == "media") {
             val requester = permissionRequester
@@ -148,12 +183,26 @@ class DeviceCapabilities(
                 // 没有前台 Activity 或弹窗发起失败：继续执行下面的系统设置页回退。
             }
         }
-        val ok = try {
-            CapabilityManager.requestPermission(context, key)
+        // D15：拉起系统设置页是「把用户送到授权入口」，属于 pending（等待用户在系统里确认）；
+        // 真正失败（没有前台 Activity / 系统拒绝跳转）必须带明确原因，不能只回一个裸 false。
+        val (ok, reason) = try {
+            CapabilityManager.requestPermissionDetailed(context, key)
         } catch (e: Exception) {
-            false
+            false to "申请权限时发生异常：${e.message ?: e.javaClass.simpleName}"
         }
-        return JSONObject().put("ok", ok).put("pending", false).put("key", key)
+        return JSONObject().put("ok", ok).put("pending", ok).put("key", key)
+            .apply {
+                if (!ok) {
+                    put(
+                        "error", JSONObject()
+                            .put("code", "PERMISSION_REQUEST_NOT_PENDING")
+                            .put(
+                                "message",
+                                reason.ifBlank { "未能拉起系统授权页：没有可用的前台 Activity，或系统拒绝了跳转" },
+                            ),
+                    )
+                }
+            }
     }
 
     /** 读取剪贴板纯文本；无内容或读取失败返回 null。 */

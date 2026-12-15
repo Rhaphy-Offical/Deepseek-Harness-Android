@@ -29,9 +29,19 @@ class TerminalStreamService(private val defaultCwd: File? = null) {
         val dataListeners = CopyOnWriteArrayList<(String) -> Unit>()
         val endListeners = CopyOnWriteArrayList<() -> Unit>()
         @Volatile var closed = false
+        /** onEnd 恰好触发一次（进程自然退出与 close() 两条路径会竞争）。 */
+        val ended = java.util.concurrent.atomic.AtomicBoolean(false)
     }
 
     private val sessions = ConcurrentHashMap<String, Session>()
+
+    /** 触发会话结束回调一次；重复调用（close 与 reader 退出）安全。 */
+    private fun finish(session: Session) {
+        session.closed = true
+        if (session.ended.compareAndSet(false, true)) {
+            session.endListeners.forEach { listener -> runCatching { listener() } }
+        }
+    }
 
     /** 启动一个会话并立即开始把 stdout/stderr（已合并）推给订阅者。 */
     fun open(cwd: String? = null): String {
@@ -41,8 +51,17 @@ class TerminalStreamService(private val defaultCwd: File? = null) {
             ?: defaultCwd
         val builder = ProcessBuilder("/system/bin/sh").redirectErrorStream(true)
         if (dir != null && dir.isDirectory) builder.directory(dir)
+        // F5/F10：shell 进程环境不注入 LD_LIBRARY_PATH；运行时命令由包装函数隔离。
+        AppNativeRuntime.applyEnv(builder.environment(), includeLibraryPath = false)
         val process = builder.start()
         val session = Session(id, process, process.outputStream)
+        val init = AppNativeRuntime.shellFunctions()
+        if (init.isNotEmpty()) {
+            try {
+                session.stdin.write(init.toByteArray(Charsets.UTF_8))
+                session.stdin.flush()
+            } catch (_: Exception) {}
+        }
         sessions[id] = session
 
         Thread {
@@ -61,8 +80,7 @@ class TerminalStreamService(private val defaultCwd: File? = null) {
             } catch (_: Exception) {
                 // 进程被关闭 / 管道断开，按结束处理。
             }
-            session.closed = true
-            session.endListeners.forEach { listener -> runCatching { listener() } }
+            finish(session)
         }.apply { isDaemon = true; name = "dsh-term-$id"; start() }
 
         return id
@@ -102,10 +120,9 @@ class TerminalStreamService(private val defaultCwd: File? = null) {
     /** 关闭会话（杀掉 shell）；幂等，未知会话返回 false。 */
     fun close(id: String): Boolean {
         val session = sessions.remove(id) ?: return false
-        session.closed = true
         try { session.stdin.close() } catch (_: Exception) {}
         session.process.destroy()
-        session.endListeners.forEach { listener -> runCatching { listener() } }
+        finish(session)
         return true
     }
 

@@ -121,7 +121,7 @@ class DesktopBridge(
             "locale.changed" -> { prefs.edit().putString("locale", payload.getString("locale")).apply(); resolve(id, JSONObject().put("ok", true)) }
             "device.info" -> resolve(id, JSONObject().put("value", deviceInfo()))
             "clipboard.readImage" -> resolve(id, readClipboardImage())
-            "file.save" -> resolve(id, saveFile(payload))
+            "file.save" -> handleFileSave(id, payload)
             // 交接文件：在文件夹中显示 / 默认应用打开 / 另存为（SAF）。
             // 结果统一为 {ok, ...}；另存为等待系统对话框返回后才 resolve 同一 id。
             "file.reveal" -> resolve(id, ai.deepseek.dsh.android.host.FileActions.revealInFolder(payload.optString("path")))
@@ -130,9 +130,11 @@ class DesktopBridge(
                 val actions = ai.deepseek.dsh.android.host.FileActions
                 val result = actions.requestSaveAs(payload.optString("path"))
                 if (result.optBoolean("pending") == true) {
-                    actions.onSaveResult = { ok, message ->
-                        emit("file.saveAs.result", JSONObject().put("ok", ok).put("message", message))
-                        resolve(id, JSONObject().put("ok", ok).put("message", message))
+                    actions.onSaveResult = { ok, message, uri ->
+                        emit("file.saveAs.result", JSONObject().put("ok", ok).put("message", message)
+                            .put("path", uri ?: JSONObject.NULL))
+                        resolve(id, JSONObject().put("ok", ok).put("message", message)
+                            .put("path", uri ?: JSONObject.NULL))
                     }
                 } else {
                     resolve(id, result)
@@ -524,35 +526,131 @@ class DesktopBridge(
         return JSONObject().put("bytes", JSONObject.NULL)
     }
 
-    private fun saveFile(payload: JSONObject): JSONObject {
-        val url = payload.getString("url")
+    /**
+     * DSH 原生文件菜单的保存入口（`dshDesktop.fileActions.save`）。
+     *
+     * 上游契约要求返回 `{status:'saved',path}` | `{status:'requested'}` | `{status:'cancelled'}`：
+     * - `saveAs`：必须弹系统保存对话框（SAF），用户选完目标才 resolve；取消返回 `cancelled`；
+     * - `download`：写进应用 Download 目录或交给系统下载器，返回 `requested`（已开始下载）。
+     *
+     * 来源三种：页面读好的字节（`bytesBase64`）、`data:` URL、`http(s)` URL（原生自己取，同源带本机 token）。
+     * 旧实现只认 `data:` 与 `http(s)`，而文件菜单在 `source.read` 存在时给的是 `blob:` URL，
+     * DownloadManager 遇到它直接抛 Java 异常 —— 这就是「另存为点了没反应」的根因。
+     */
+    private fun handleFileSave(id: String, payload: JSONObject) {
+        val mode = if (payload.optString("mode") == "saveAs") "saveAs" else "download"
         val name = sanitizeName(payload.optString("name").ifBlank { "download-${UUID.randomUUID()}" })
-        val mode = payload.optString("mode", "download")
-        if (url.startsWith("data:")) {
-            val base64 = url.substringAfter(",", "")
-            val bytes = Base64.getDecoder().decode(base64)
-            val file = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), name)
-            FileOutputStream(file).use { it.write(bytes) }
-            if (mode == "saveAs") shareFile(file)
-            return JSONObject().put("status", "saved").put("path", file.absolutePath)
+        val url = payload.optString("url")
+        val inline = payload.optString("bytesBase64")
+        when {
+            inline.isNotBlank() -> {
+                val bytes = runCatching { Base64.getDecoder().decode(inline) }.getOrNull()
+                if (bytes == null) { reject(id, "文件字节无法解码"); return }
+                finishSave(id, mode, name, bytes, null)
+            }
+            url.startsWith("data:") -> {
+                val bytes = runCatching { decodeDataUrl(url) }.getOrNull()
+                if (bytes == null) { reject(id, "data URL 无法解码"); return }
+                finishSave(id, mode, name, bytes, null)
+            }
+            url.startsWith("http://") || url.startsWith("https://") -> {
+                if (mode == "download") {
+                    // 下载模式沿用系统下载器：带通知，用户可在系统「下载」里查看。
+                    val started = runCatching { enqueueDownload(url, name) }.getOrNull()
+                    if (started == null) { reject(id, "无法开始下载：$url"); return }
+                    resolve(id, started)
+                } else {
+                    // 另存为必须先拿到字节：原生直接取（同源带本机 token），落到缓存再走 SAF。
+                    Thread {
+                        val temp = runCatching { fetchToTemp(url, name, payload.optJSONObject("headers")) }.getOrNull()
+                        if (temp == null) { reject(id, "无法读取文件：$url"); return@Thread }
+                        finishSave(id, mode, name, null, temp)
+                    }.start()
+                }
+            }
+            else -> reject(id, "不支持的文件来源：$url")
         }
+    }
+
+    /** 字节/临时文件就绪后分流：另存为等系统对话框，下载直接落盘。 */
+    private fun finishSave(id: String, mode: String, name: String, bytes: ByteArray?, source: File?) {
+        val actions = ai.deepseek.dsh.android.host.FileActions
+        if (mode == "saveAs") {
+            val result = if (bytes != null) actions.requestSaveAsBytes(name, bytes)
+            else actions.requestSaveAs(source?.path)
+            if (result.optBoolean("pending") != true) {
+                source?.delete()
+                reject(id, result.optString("error", "无法打开保存对话框"))
+                return
+            }
+            actions.onSaveResult = { ok, message, uri ->
+                source?.delete()
+                emit("file.save.result", JSONObject().put("ok", ok).put("message", message)
+                    .put("path", uri ?: JSONObject.NULL))
+                when {
+                    ok -> resolve(id, JSONObject().put("status", "saved")
+                        .put("path", uri ?: JSONObject.NULL).put("message", message))
+                    // 取消不是错误：按上游契约返回 cancelled，页面静默返回。
+                    uri == null && message.startsWith("已取消") ->
+                        resolve(id, JSONObject().put("status", "cancelled").put("message", message))
+                    else -> reject(id, message)
+                }
+            }
+            return
+        }
+        if (bytes != null) {
+            val file = runCatching { actions.saveBytesToDownloads(name, bytes) }.getOrNull()
+            if (file == null) { reject(id, "无法写入下载目录"); return }
+            resolve(id, JSONObject().put("status", "requested").put("path", file.absolutePath))
+            return
+        }
+        resolve(id, JSONObject().put("status", "requested").put("path", source?.absolutePath ?: JSONObject.NULL))
+    }
+
+    private fun decodeDataUrl(url: String): ByteArray {
+        val meta = url.substringBefore(',', "")
+        val body = url.substringAfter(',', "")
+        return if (meta.contains(";base64")) Base64.getDecoder().decode(body)
+        else java.net.URLDecoder.decode(body, "UTF-8").toByteArray(Charsets.UTF_8)
+    }
+
+    /** 原生取 http(s) 原文到缓存文件；同源请求由页面带上本机 token。 */
+    private fun fetchToTemp(url: String, name: String, headers: JSONObject?): File {
+        val connection = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "DSHAndroid/1.0")
+        }
+        try {
+            if (headers != null) {
+                headers.keys().forEach { key -> connection.setRequestProperty(key, headers.optString(key)) }
+            }
+            val code = connection.responseCode
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            val dir = File(context.cacheDir, "saveas").apply { if (!isDirectory) mkdirs() }
+            val file = File(dir, name)
+            connection.inputStream.use { input -> FileOutputStream(file).use { input.copyTo(it) } }
+            return file
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun enqueueDownload(url: String, name: String): JSONObject {
         val req = DownloadManager.Request(Uri.parse(url))
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, name)
             .setTitle(name)
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
         dm.enqueue(req)
-        return JSONObject().put("status", "started")
+        return JSONObject().put("status", "requested")
     }
 
-    private fun shareFile(file: File) {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension) ?: "application/octet-stream"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, file.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    /** 桥调用失败：页面侧 Promise reject，DSH 会提示「无法保存文件」。 */
+    private fun reject(id: String, message: String) {
+        emit("bridge.response", JSONObject().put("id", id).put("ok", false)
+            .put("error", JSONObject().put("message", message)))
     }
 
     private fun sanitizeName(name: String): String = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "download" }

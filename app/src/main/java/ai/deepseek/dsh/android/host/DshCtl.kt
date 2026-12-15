@@ -76,7 +76,24 @@ class DshCtl(
                 capabilities()?.appDetails() ?: CapabilityManager.openAppDetails(context)
                 "已打开应用详情设置页"
             }
-            "status" -> capabilities()?.status()?.toString(2) ?: "设备能力 provider 未就绪"
+            null, "status" -> {
+                val json = capabilities()?.status() ?: return "设备能力 provider 未就绪"
+                // shell 身份必须来自实测（DeviceCapabilities 已查 probeIdentity）。
+                val backend = json.optString("shellBackend", shellBackend?.invoke() ?: "unknown")
+                val uid = if (json.has("shellUid")) json.optInt("shellUid") else null
+                val degraded = json.optBoolean("shellDegraded", false)
+                buildString {
+                    append(json.toString(2))
+                    append("\n\nshell 实测：backend=").append(backend)
+                    if (uid != null) append(" uid=").append(uid)
+                    if (degraded) {
+                        append("\n⚠ 提权通道已降级为 app-uid；以上 wirelessAdb=false 才是真实状态。")
+                        json.optString("shellDegradedReason").takeIf { it.isNotBlank() }?.let {
+                            append(" 原因：").append(it)
+                        }
+                    }
+                }
+            }
             else -> "未知命令：${parts[1]}。输入 dshctl help 查看可用命令。"
         }
     }

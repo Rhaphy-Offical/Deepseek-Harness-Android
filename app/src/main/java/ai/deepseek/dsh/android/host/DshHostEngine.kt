@@ -511,6 +511,8 @@ internal class DshHostEngine(private val context: Context) {
                 // 和真实 shell.exec(backend) 不一致。这里实时读取真实后端。
                 put("shellBackend", runCatching { shellBackend?.invoke() ?: DeviceShell.currentBackend() }
                     .getOrDefault("app-uid"))
+                put("workspaceDevicePath", workspacePath())
+                put("pathMapping", "/dsh/<workspace-alias> -> ${workspacePath()}；/dsh/home|tmp|config|node_modules 为镜像 VFS，设备不可见")
                 put("deviceShell", true)
             }
             "host.pickDirectory" -> {
@@ -1799,13 +1801,19 @@ internal class DshHostEngine(private val context: Context) {
             .put("required", JSONArray().put("action"))))
         // schedule_add 已移除：统一使用 GoalScheduleTools 暴露的 DSH 原版 schedule_create。
         // 分发处仍保留 schedule_add 作为旧调用的兼容别名，但不再向模型暴露第二个 schema。
-        .put(extraTools.schemas())
-        .put(pluginManager.schemas())
-        .put(mcpResources.schemas())
-        .put(workflowTools.schemas())
-        .put(subagentControl.schemas())
-        .put(sessionQueryTools.schemas())
-        .put(goalScheduleTools.schemas())
+        // 各模块 schemas() 返回的是"工具数组"：必须逐项拍平追加。
+        // 此前写成 .put(module.schemas())，把整个数组嵌套成单个 JSONArray 项
+        // （tools[33..39] 为 7 个嵌套数组），provider 端 422 unknown variant 拒收，
+        // 经典引擎接入这些模块后所有 agent 会话全部失败（真机 422 复现定位）。
+        .also { base ->
+            for (module in arrayOf(
+                extraTools.schemas(), pluginManager.schemas(), mcpResources.schemas(),
+                workflowTools.schemas(), subagentControl.schemas(), sessionQueryTools.schemas(),
+                goalScheduleTools.schemas(),
+            )) {
+                for (i in 0 until module.length()) base.put(module.opt(i))
+            }
+        }
     }
 
     private fun toolSchemas(presetId: String): JSONArray {
@@ -1855,26 +1863,10 @@ internal class DshHostEngine(private val context: Context) {
      * 页面桥与预览 dev 运行时共用的审批判定。拿不到会话时 fail-closed。
      * 保持单一实现，避免两处口径漂移（见 [authorizeDevRuntime]）。
      */
-    private val jsBridgeAuthorize: (String, JSONObject) -> Boolean = { op, args ->
-        val sensitive = op in setOf(
-            "js.shell.run", "js.shell.background", "js.shell.runMany",
-            "js.fs.write", "js.fs.writeMany", "js.dshctl",
-        )
-        val verdict = approvalPolicy.decision(if (sensitive) "bash" else op, args)
-        if (!verdict.ask && verdict.reason != null) false // 非法升级，拒绝
-        else if (!verdict.ask) {
-            // 即使 preset 放行，脚本 dshctl 的高危子命令仍必须单独确认。
-            if (op == "js.dshctl" && isHighRiskDshctl(args.optString("command"))) {
-                requestJsConfirmation("js.dshctl", args, "脚本 dshctl 高危子命令：" + args.optString("command"))
-            } else true
-        } else {
-            val sid = toolSessionId.get()?.ifBlank { null } ?: currentAgentSessionId.ifBlank { null }
-            val session = sid?.let { synchronized(sessions) { sessions[it] } }
-            if (session == null) false
-            else requestApproval(session,
-                ToolCall("js-" + op, op, args.toString()),
-                verdict.reason ?: "允许此脚本操作？")
-        }
+    private val jsBridgeAuthorize: (String, JSONObject) -> Boolean = { _op, _args ->
+        // 唯一权限开关：界面「完全权限」菜单。permissive ⇒ 放行，其余 ⇒ 拒绝。
+        // 不再在此之外另设会话弹窗或 dshctl 高危二次确认，避免两套审批口径漂移。
+        approvalPolicy.isFullAccess()
     }
 
     /** 供 LocalDshHost 的 DevRuntime 复用页面桥的审批口径。 */
@@ -2026,11 +2018,21 @@ internal class DshHostEngine(private val context: Context) {
     /** 实时计算，绝不缓存空集合：配置/工具列表刷新后下一次分发即可见。 */
     private fun mcpToolNames(): Set<String> = schemaNames(mcpBridge.schemas())
     private val jobs by lazy {
-        DshBackgroundJobs { command, cwd ->
-            shellExec?.invoke(command, cwd)
-                ?: DeviceShell.Result(-1, "", "shell backend unavailable", "app-uid")
-        }
+        DshBackgroundJobs(
+            exec = { command, cwd ->
+                shellExec?.invoke(command, cwd)
+                    ?: DeviceShell.Result(-1, "", "shell backend unavailable", "app-uid")
+            },
+            // D10：任务状态与输出落盘，重启后 job_list / job_output 仍能查到真实历史。
+            persistDir = java.io.File(context.filesDir, "dsh-jobs"),
+        )
     }
+
+    /** D10：把任务注册表暴露给设备桥，使「重启后仍可查到历史任务」可被 RPC 验证。 */
+    fun jobListProvider(): () -> org.json.JSONArray = { jobs.list() }
+
+    /** D10：后台任务启动入口（与 job_* 工具共享同一注册表实例）。 */
+    fun jobStarter(): (String, String?) -> String = { command, label -> jobs.start(command, null, label) }
 
     /** 未经显式批准就执行敏感工具时，把 DSH 的沙箱拒绝/升级提示附在工具结果文本里。 */
     private fun withEscalationHint(tc: ToolCall, args: JSONObject, outcome: ToolOutcome): ToolOutcome {
@@ -2385,9 +2387,14 @@ internal class DshHostEngine(private val context: Context) {
 
     private fun resolvePath(raw: String?): java.io.File {
         val base = java.io.File(workspacePath()).canonicalFile
-        val f = if (raw.isNullOrBlank()) base
-        else if (raw.startsWith("/")) java.io.File(raw).canonicalFile
-        else java.io.File(base, raw).canonicalFile
+        val text = raw?.trim().orEmpty()
+        // 与设备桥/Worker 同一口径：VFS 工作区别名（/dsh/workspace、/dsh/<name>）
+        // 先归一成工作区相对路径，否则经典宿主工具会把 /dsh/... 当成不存在的设备绝对路径。
+        val mapped = DeviceWorkspacePaths.workspaceRelative(text) ?: text
+        if (mapped.contains('\u0000')) return base
+        val f = if (mapped.isEmpty()) base
+        else if (mapped.startsWith("/")) java.io.File(mapped).canonicalFile
+        else java.io.File(base, mapped).canonicalFile
         return f
     }
 
@@ -2878,6 +2885,27 @@ internal class DshHostEngine(private val context: Context) {
             conn.connectTimeout = 20_000
             conn.readTimeout = 120_000
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            // HttpURLConnection surfaces HTTP error responses (401/429/5xx) as
+            // FileNotFoundException on getInputStream() — the agent turn then died
+            // with a bare URL and no diagnostic. Check the status first and surface
+            // a short error-body summary instead (never echoes the API key).
+            val status = conn.responseCode
+            if (status >= 400) {
+                val detail = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?.replace(Regex("\"(?:api[_-]?key|authorization)\"\\s*:\\s*\"[^\"]*\"", RegexOption.IGNORE_CASE), "\"$1\":\"<redacted>\"")
+                    ?.take(400)
+                val summary = if (detail.isNullOrBlank()) "" else ": $detail"
+                // 名单化诊断：便于定位是哪个工具的 schema 被 provider 拒收（只记录名字/形状，不含参数）。
+                if (tools != null) {
+                    val names = (0 until tools.length()).map { i ->
+                        val item = tools.opt(i)
+                        (item as? JSONObject)?.optJSONObject("function")?.optString("name")
+                            ?.takeIf { it.isNotBlank() } ?: "MALFORMED@$i(${item?.javaClass?.simpleName})"
+                    }
+                    Log.w(TAG, "LLM HTTP $status tools(${tools.length()}): ${names.joinToString(",")}")
+                }
+                throw java.io.IOException("LLM HTTP $status$summary")
+            }
             val text = StringBuilder()
             val calls = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->

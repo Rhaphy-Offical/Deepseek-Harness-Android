@@ -55,7 +55,15 @@ object ModelPickerStyleScript {
     'background:#ffffff!important;' +
     'border:1px solid rgba(0,0,0,0.08)!important;' +
     'box-shadow:0 8px 24px rgba(0,0,0,0.12)!important;' +
-    'border-radius:12px!important;overflow:visible!important;}';
+    // 高度由 fixMenus() 按触发器上方可用空间约束；这里必须允许裁剪，
+    // 否则内部滚动容器被外层 visible 撑开，列表既没有滚动条也滚不动。
+    'border-radius:12px!important;overflow:hidden!important;display:flex!important;flex-direction:column!important;}' +
+    // 模型列表的滚动条：WebView 默认是叠加式、滚动时才出现，触摸下等于没有。
+    // 显式给宽度与滑块颜色，让「下面还有内容」始终可见。
+    '[class*="XgL0oq_groups"]{scrollbar-width:thin;}' +
+    '[class*="XgL0oq_groups"]::-webkit-scrollbar{width:10px!important;}' +
+    '[class*="XgL0oq_groups"]::-webkit-scrollbar-thumb{background:rgba(120,120,120,0.55)!important;border-radius:5px!important;}' +
+    '[class*="XgL0oq_groups"]::-webkit-scrollbar-track{background:rgba(120,120,120,0.10)!important;border-radius:5px!important;}';
 
   try {
     var s = document.createElement('style');
@@ -92,6 +100,14 @@ object ModelPickerStyleScript {
           setStyle(g, 'top', 'auto'); setStyle(g, 'bottom', 'auto');
           setStyle(g, 'width', '100%');
           setStyle(g, 'height', 'auto');
+          // 列表自身滚动：模型多时（WorkBuddy 两个区合计几十个）必须能滚，
+          // 否则整张菜单长到 2000px 被视口裁掉，既无滚动条也滚不动。
+          setStyle(g, 'flex', '1 1 auto');
+          setStyle(g, 'min-height', '0');
+          setStyle(g, 'max-height', '100%');
+          setStyle(g, 'overflow-y', 'auto');
+          setStyle(g, '-webkit-overflow-scrolling', 'touch');
+          setStyle(g, 'touch-action', 'pan-y');
         });
         var r = menu.getBoundingClientRect();
         if (r.width === 0) return;
@@ -107,7 +123,11 @@ object ModelPickerStyleScript {
         setStyle(menu, 'left', Math.round(Math.max(12, Math.min(tr.right - w, innerWidth - w - 12))) + 'px');
         setStyle(menu, 'height', 'auto');
         setStyle(menu, 'min-height', '98px');
-        setStyle(menu, 'max-height', 'none');
+        // 菜单在触发器上方展开：可用高度 = 触发器顶到视口顶，最少留 160px；
+        // 同时不超过视口的 72%，避免超长列表把整屏占满。
+        var avail = Math.max(160, Math.round(tr.y - 16));
+        var maxH = Math.min(avail, Math.round(innerHeight * 0.72));
+        setStyle(menu, 'max-height', maxH + 'px');
         var h = menu.getBoundingClientRect().height;
         var top = Math.max(8, Math.round(tr.y - h - 8));
         setStyle(menu, 'top', top + 'px');

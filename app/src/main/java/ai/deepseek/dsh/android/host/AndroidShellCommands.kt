@@ -82,6 +82,18 @@ class AndroidShellCommands(
         val tokens = tokenize(line.trim()) ?: return fail(EXIT_USAGE, "命令解析失败：引号未闭合")
         if (tokens.isEmpty()) return null
         val args = tokens.drop(1)
+        // With a privileged adb-wireless backend these commands are real on the
+        // device shell. Let that backend handle them instead of refusing here.
+        if (DeviceShell.currentBackend() == "adb-wireless") {
+            val sub = args.firstOrNull()?.lowercase()
+            if (tokens[0].lowercase() == "input" && sub in setOf("tap", "swipe", "keyevent")) return null
+            if (tokens[0].lowercase() == "wm" && sub in setOf("size", "density") && args.size > 1) return null
+            // D8：settings 在 uid 2000 下是真实设备命令；Android API 层没有
+            // WRITE_SECURE_SETTINGS 权限，只能读不能写，且写还要过审批门禁。
+            // 提权通道可用时一律交给设备 shell 执行（settings get/put 都一样），
+            // 否则宿主连自己的无障碍启用项都读/写不了。
+            if (tokens[0].lowercase() == "settings") return null
+        }
         return when (tokens[0].lowercase()) {
             "pm" -> pm(args)
             "am" -> am(args)
@@ -501,12 +513,26 @@ class AndroidShellCommands(
                     fail(EXIT_ERROR, "无障碍服务未找到可编辑焦点或写入失败；文本未输入")
                 }
             }
-            "tap" -> unavailable(
-                "input tap: 无障碍服务只支持按文本点击，没有坐标级注入；adb-wireless 提权也不绕过此门禁。未点击；如需点按请用 device_screen_click（需 accessibility=true）。",
-            )
-            "swipe" -> unavailable(
-                "input swipe: 无障碍服务未开启 canPerformGestures，没有 gesture 通道；adb-wireless 提权也不绕过此门禁。未滑动。",
-            )
+            "tap" -> {
+                val x = args.getOrNull(1)?.toIntOrNull()
+                val y = args.getOrNull(2)?.toIntOrNull()
+                if (x == null || y == null) fail(EXIT_USAGE, "用法：input tap <x> <y>")
+                else {
+                    val r = service.tapXY(x, y)
+                    if (r.ok) ok("已通过无障碍服务坐标点击 ($x,$y)")
+                    else fail(EXIT_ERROR, "input tap 失败：${r.message ?: r.code}；未点击")
+                }
+            }
+            "swipe" -> {
+                val nums = args.drop(1).mapNotNull { it.toIntOrNull() }
+                if (nums.size < 4) fail(EXIT_USAGE, "用法：input swipe <x1> <y1> <x2> <y2> [duration]")
+                else {
+                    val duration = nums.getOrNull(4)?.toLong() ?: 300L
+                    val r = service.swipeXY(nums[0], nums[1], nums[2], nums[3], duration)
+                    if (r.ok) ok("已通过无障碍服务坐标滑动 (${nums[0]},${nums[1]})→(${nums[2]},${nums[3]})")
+                    else fail(EXIT_ERROR, "input swipe 失败：${r.message ?: r.code}；未滑动")
+                }
+            }
             "keyevent" -> inputKeyevent(service, args.drop(1))
             else -> fail(EXIT_USAGE, "用法：input text <text> | input tap <x> <y> | input keyevent <code> | input swipe ...")
         }

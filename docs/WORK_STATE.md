@@ -1,3 +1,9 @@
+# 2026-12-14 WorkBuddy 对话链路修复（真机 PASS）
+- 根因：Worker node:stream shim 的 readable-stream 浏览器版缺 fromWeb 内部助手，插件 RecoveryStream.consume 在 SSE 头已写出后抛错 → res.end() → provider 收到空完成（EMPTY_RESPONSE）。
+- 修复：implemented/stream.ts 新增 fromWebOverride（只用公开面实现 web→node 流适配，支持 signal/duplex-pair），重建 preview（worker-BOZGdrfj.js / bootstrap-YSd31gqD.js）+ APK 并安装；overlay 恢复为无探针原版 5.38.13。
+- 真机：fromWeb 往返 OK；冷启动原版插件对话端到端 PASS（回复 OK，101 tok/s）；/usage signed-in、/cli-live 200、boot modules=982 overlays=4、console 0 错误。
+- 详见 android/_tools/REPORT_2026-12-14_workbuddy_chat_fix.md。
+
 # 2026-11-27 API Key 与安全键盘
 - 御主提供的 DeepSeek API Key 已通过本机桥 `credentials.set {ref:DEEPSEEK_API_KEY}` 写入应用私有 SharedPreferences（只存设备，不写仓库；临时脚本已删除）。
 - 安全键盘原因：DSH `ApiKeyInput.tsx` 使用 `type=password` + `autocomplete=new-password`，MIUI 对密码框启用安全键盘并禁止粘贴。

@@ -1,0 +1,5 @@
+#!/system/bin/sh
+R=$(readlink -f "$0"); D=$(dirname "$R")
+E="${DSH_APP_ROOT:-/data/data/ai.deepseek.dsh.android/files/dsh-runtime}"
+[ -n "$LD_LIBRARY_PATH" ] || export LD_LIBRARY_PATH="${DSH_APP_LIB:-$E/shimlib}"
+exec "$D/libnode.so" "$E/lib/node_modules/npm/bin/npx-cli.js" "$@"

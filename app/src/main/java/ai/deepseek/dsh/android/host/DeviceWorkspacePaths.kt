@@ -28,7 +28,32 @@ object DeviceWorkspacePaths {
         val rest = raw.substring(DSH_ROOT.length + 1)
         val first = rest.substringBefore('/')
         if (first.isEmpty() || first in IMAGE_ROOTS) return null
-        val suffix = rest.substringAfter('/', "")
+        // 归一化多余斜杠：/dsh/workspace//x 与 /dsh/workspace/x 指向同一文件；
+        // 旧实现切出 "/x"（以 / 开头），Kotlin File(root, "/x") 会跳成设备绝对路径 /x，
+        // 导致合法路径被误判越界或读错位置。
+        val suffix = rest.substringAfter('/', "").trimStart('/')
         return if (suffix.isEmpty()) "." else suffix
+    }
+
+    /**
+     * 若路径属于镜像自有 VFS，返回一级根名（home/tmp/config/node_modules）；
+     * 否则返回 null。用于向 agent 解释「为什么 read 能开而 device.fs 看不到」。
+     */
+    fun imageRoot(raw: String): String? {
+        if (!raw.startsWith("$DSH_ROOT/")) return null
+        val first = raw.removePrefix("$DSH_ROOT/").substringBefore('/')
+        return first.takeIf { it in IMAGE_ROOTS }
+    }
+
+    /** 把工作区越界错误改写成带域说明的可执行提示。 */
+    fun outsideWorkspaceMessage(raw: String): String {
+        val image = imageRoot(raw)
+        return if (image != null) {
+            "路径 $raw 属于 DSH 镜像 VFS（/$image），不是 Android 设备路径：" +
+                "read 等 VFS 工具可以访问，但 device.fs.* 与设备 shell 看不到。" +
+                "请先把文件复制到 /dsh/workspace/（或 /dsh/<工作区别名>/）再使用设备工具。"
+        } else {
+            "路径越出 SAF 工作区: $raw（可用 device.path.resolve 查询路径所属可见域与真实映射）"
+        }
     }
 }

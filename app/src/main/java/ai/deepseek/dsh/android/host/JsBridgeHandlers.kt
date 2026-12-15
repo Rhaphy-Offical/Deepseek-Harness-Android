@@ -47,10 +47,14 @@ class JsBridgeHandlers(
 
     /** 未注入 jobs 时的回退注册表：仍由真实 shell 后端执行，任务状态/output 都是真的。 */
     private val fallbackJobs: DshBackgroundJobs by lazy {
-        DshBackgroundJobs { command, cwd ->
-            host?.execShell(command, cwd)
-                ?: DeviceShell.Result(-1, "", "shell unavailable", "app-uid")
-        }
+        DshBackgroundJobs(
+            exec = { command, cwd ->
+                host?.execShell(command, cwd)
+                    ?: DeviceShell.Result(-1, "", "shell unavailable", "app-uid")
+            },
+            // 与主注册表共用同一落盘目录，重启后仍能查到真实历史任务。
+            persistDir = java.io.File(workspacePath(), ".dsh-jobs"),
+        )
     }
     private val backgroundJobs: DshBackgroundJobs get() = jobs ?: fallbackJobs
 

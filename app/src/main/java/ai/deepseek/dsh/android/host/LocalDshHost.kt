@@ -237,12 +237,15 @@ class LocalDshHost(private val context: Context) {
      */
     val browserOps: (String, JSONObject) -> String = { op, args -> browser.callSync(op, args) }
 
+    /** 上次尝试无障碍自愈的时刻（毫秒），用于限流。 */
+    @Volatile
+    private var lastA11yHealAtMs: Long = 0L
+
     /**
      * 设备内建 shell 命令：`dshctl` 不是系统二进制，但在设备 shell 入口拦截后
      * 统一走这里，使 AI 能用 bash 调度所有设备能力。
      */
-    private val dshCtl by lazy {
-        DshCtl(
+    private val dshCtl by lazy {        DshCtl(
             context,
             { DeviceCapabilities(context, { key ->
                 val perms = when (key) {
@@ -288,6 +291,12 @@ class LocalDshHost(private val context: Context) {
         MediaCapture.bind(context)
         // 启动即清理历史遗留的重复挂载行，避免 Worker 一启动就 fail-fast。
         pluginPatchGuard.guardFile()
+        // 修复旧版本 overlay 里硬编码的 /dsh/workspace/plugins/<name>/ 路径：
+        // 插件实际挂载在 /dsh/node_modules/<name>/，错误路径导致 import ENOENT、
+        // 装载成功却无任何新增内容。只改一次（marker 守卫）。
+        try { pluginAdapter.migrateInstalledOverlays() } catch (e: Exception) {
+            android.util.Log.w("LocalDshHost", "overlay migration skipped: ${e.message}")
+        }
         shell.fullAccessProvider = { approvalPolicy.isFullAccess() }
         // pm clear / settings put 等破坏性命令的令牌必须由宿主钉到当前工具会话审批；
         // 无会话（例如插件直连 RPC）一律拒绝，confirm() 才会真正执行已批准的操作。
@@ -299,6 +308,10 @@ class LocalDshHost(private val context: Context) {
         // 否则两套 shell 会各自做 mDNS 发现/握手，后端状态也可能漂移。
         deviceTypert.attachHost(this)
         deviceTypert.attachShell(shell)
+        // engine 在本 init 块之后才赋值，因此这里用 lambda 延迟取用：
+        // provider 被调用时 engine 早已就绪。
+        deviceTypert.attachJobs { engine.jobListProvider()() }
+        deviceTypert.attachJobStarter { command, label -> engine.jobStarter()(command, label) }
         deviceTypert.setShellBuiltinHandler { line -> dispatchBuiltin(line) }
         // 配对信任的 adb key 持久化在私有偏好里，但 shell 通道是进程内状态：
         // 重启后后台自动重建 uid 2000 通道，避免回退到 app-uid。只在这里做一次，
@@ -322,6 +335,8 @@ class LocalDshHost(private val context: Context) {
                         if (!ApkBuildToolchain.isInstalled()) {
                             ApkBuildToolchain.ensureInstalled(context, shell)
                         }
+                        // 提权可用时顺带自愈被系统清掉的无障碍开关（见 healAccessibilityIfDropped）。
+                        healAccessibilityIfDropped()
                     }
                     Thread.sleep(3_000)
                 } catch (_: InterruptedException) {
@@ -329,6 +344,59 @@ class LocalDshHost(private val context: Context) {
                 } catch (_: Exception) {}
             }
         }, "dsh-wireless-pair-reaper").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 无障碍掉权限自愈。
+     *
+     * 现象：系统提示「无障碍服务出现异常」后，DSH 的无障碍服务会被系统从
+     * `enabled_accessibility_services` 里摘掉（实测该值变成 null），此后
+     * computer_use 全部不可用，用户在系统设置里看到的是「未开启」。
+     *
+     * 平台侧证据：system_server 在扫描绑定时打印
+     * `AccessibilityManagerService: Ignoring non-encryption-aware service
+     * ComponentInfo{ai.deepseek.dsh.android/...DshAccessibilityService}` ——
+     * 系统主动忽略了我们的服务（设备重启后用户未解锁时尤其明显），随后启用项被清空。
+     *
+     * 自愈机制：DSH 已有 uid 2000 的提权通道，`settings put secure
+     * enabled_accessibility_services` 在该身份下可写。因此这里在检测到
+     * 「我们自己的服务曾连接过、但现在不在启用列表里」时，用提权通道把组件名
+     * 重新写回启用列表（**合并**已有项，不覆盖别人的服务），并恢复总开关。
+     *
+     * 边界：只恢复**本应用自己的**无障碍服务，且必须有历史连接记录
+     * （用户确实开过）；从未开过的不擅自开启——那是用户的选择权。
+     */
+    private fun healAccessibilityIfDropped() {
+        if (ai.deepseek.dsh.android.host.AccessibilityState.isEnabledInSettings(context)) return
+        // 从未连接过 = 用户没开过，不擅自开启。
+        if (!ai.deepseek.dsh.android.bridge.DshAccessibilityService.wasEverConnected(context)) return
+        val now = System.currentTimeMillis()
+        if (now - lastA11yHealAtMs < A11Y_HEAL_INTERVAL_MS) return
+        lastA11yHealAtMs = now
+        val target = ai.deepseek.dsh.android.bridge.DshAccessibilityService.serviceComponentShort(context)
+        if (target.isBlank()) return
+        // 合并写入：读出当前列表（可能包含别的应用的服务），只追加自己这一项。
+        // 必须走提权直通（execPrivilegedRaw）：API 层没有 WRITE_SECURE_SETTINGS 权限，
+        // 且 `settings put` 在 API 层只会挂起等审批，永远写不进去。
+        val current = shell.execPrivilegedRaw("settings get secure enabled_accessibility_services", 15_000)
+        val existing = current.stdout.trim()
+        if (existing.split(':').any { it.equals(target, ignoreCase = true) }) return
+        val merged = if (existing.isBlank() || existing.equals("null", ignoreCase = true)) {
+            target
+        } else {
+            "$existing:$target"
+        }
+        val cmd = "settings put secure enabled_accessibility_services '$merged'; " +
+            "settings put secure accessibility_enabled 1"
+        val result = shell.execPrivilegedRaw(cmd, 20_000)
+        if (result.exitCode == 0) {
+            android.util.Log.i("DshHost", "a11y self-heal: re-enabled $target via privileged shell")
+        } else {
+            android.util.Log.w(
+                "DshHost",
+                "a11y self-heal failed for $target: exit=${result.exitCode} ${result.stderr.take(120)}",
+            )
+        }
     }
 
     /**
@@ -525,8 +593,9 @@ class LocalDshHost(private val context: Context) {
 
     fun execShell(command: String, cwd: String?): DeviceShell.Result = shell.exec(command, cwd)
 
-    fun shellBackend(): String = shell.backend()
-    fun hasPrivilegedChannel(): Boolean = shell.backend() == "adb-wireless"
+    fun shellBackend(): String = shell.probeIdentity(refresh = false).backend
+    fun hasPrivilegedChannel(): Boolean = shell.probeIdentity(refresh = false).privileged
+    fun shellIdentity(): JSONObject = shell.identityStatus(refresh = true)
 
     /** 用户在设置页点「无线调试提权」时直接弹出配对对话框。 */
     fun openWirelessPairDialog() {
@@ -706,6 +775,9 @@ class LocalDshHost(private val context: Context) {
     /** 真正从 assets 读取（探测优先级、字节与 MIME 判定不变），按容量决定是否入缓存。 */
     private fun readStaticAsset(path: String, large: Boolean): CachedAsset? {
         val assetPath = if (path == "/" || path.isEmpty()) "index.html" else path.trimStart('/')
+        // 拒绝 .. / 反斜杠 / NUL 段：静态资源只能来自 APK assets 自身。
+        if (assetPath.contains('\u0000') || assetPath.contains('\\') ||
+            assetPath.split('/').any { it == "." || it == ".." }) return null
         // VFS 镜像以 .bin 存放，避免 aapt 把 .tar.gz 解压成 .tar；同时兼容旧命名。
         val candidates = mutableListOf(assetPath)
         if (!assetPath.endsWith(".bin")) candidates.add("$assetPath.bin")
@@ -806,7 +878,7 @@ class LocalDshHost(private val context: Context) {
 
     // ---- preview 平台 API 同源反向代理（严格白名单，不做任意 URL 转发） ----
 
-    private data class UpstreamRequest(val url: String, val method: String)
+    private data class UpstreamRequest(val url: String, val method: String, val streaming: Boolean = false)
 
     /** 只映射列出的平台端点；任何未在白名单内的路径都返回 null，由后续 RPC/静态路由处理。 */
     private fun proxyTarget(method: String, path: String, rawPath: String): UpstreamRequest? {
@@ -839,6 +911,17 @@ class LocalDshHost(private val context: Context) {
                 if (upstreamPath.startsWith("/v2/plugin/"))
                     upstream("https://www.workbuddy.ai", upstreamPath)
                 else null
+            }
+            // WorkBuddy 全量上游代理：Worker 里跨源 fetch 会被 CORS 拒绝（codebuddy.cn /
+            // copilot.tencent.com / workbuddy.ai 都不回 Access-Control-Allow-Origin），
+            // 而对话、目录、计费都要直连这些主机。主机名走白名单，路径原样透传，
+            // 响应**流式**回传（SSE 不能整包缓冲）。
+            (method == "GET" || method == "POST") && path.startsWith(WB_UPSTREAM_PREFIX) -> {
+                val rest = path.removePrefix(WB_UPSTREAM_PREFIX)
+                val host = rest.substringBefore('/').lowercase()
+                if (host in WB_UPSTREAM_HOSTS) {
+                    UpstreamRequest("https://$host/" + rest.substringAfter('/', "") + query, method, streaming = true)
+                } else null
             }
             else -> null
         }
@@ -889,6 +972,84 @@ class LocalDshHost(private val context: Context) {
         } catch (e: Exception) {
             send(socket, 502, "application/json",
                 JSONObject().put("ok", false).put("error", "pypi proxy failed").toString().toByteArray(Charsets.UTF_8))
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * 插件外部 API 的同源代理。WebView 的 fetch 受 CORS 限制而桌面 Node 不受，
+     * 因此把 query 里的 url 交给宿主 HttpURLConnection，原样转发方法/请求头/请求体
+     * 与响应状态/头/体。只允许 https 公网地址，拒绝本地/环回/内网以防 SSRF。
+     */
+    private fun serveHttpProxy(
+        socket: Socket,
+        method: String,
+        rawUrl: String?,
+        body: ByteArray,
+        requestLines: List<String>,
+    ) {
+        val target = try { java.net.URL(rawUrl ?: "") } catch (_: Exception) { null }
+        fun allowed(u: java.net.URL?): Boolean {
+            if (u == null || u.protocol.lowercase() != "https") return false
+            val host = u.host.lowercase()
+            if (host == "localhost" || host.endsWith(".localhost") || host == "127.0.0.1" || host == "::1") return false
+            val addr = try { java.net.InetAddress.getByName(host) } catch (_: Exception) { return false }
+            if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress) return false
+            return true
+        }
+        if (!allowed(target)) {
+            send(socket, 400, "application/json",
+                JSONObject().put("ok", false).put("error", "invalid-proxy-url").toString().toByteArray(Charsets.UTF_8))
+            return
+        }
+        var conn: java.net.HttpURLConnection? = null
+        try {
+            var current = target!!
+            repeat(3) {
+                conn = (current.openConnection() as java.net.HttpURLConnection).apply {
+                    this.requestMethod = method
+                    connectTimeout = 15_000
+                    readTimeout = 90_000
+                    instanceFollowRedirects = false
+                    doInput = true
+                    // Forward safe, CORS-relevant request headers; skip hop-by-hop and host.
+                    val skip = setOf("host", "connection", "content-length", "accept-encoding", "origin", "referer")
+                    for (line in requestLines) {
+                        val i = line.indexOf(':')
+                        if (i <= 0) continue
+                        val name = line.substring(0, i).trim()
+                        val value = line.substring(i + 1).trim()
+                        if (name.equals("X-Dsh-Local-Token", true) || name.lowercase() in skip) continue
+                        setRequestProperty(name, value)
+                    }
+                    if (body.isNotEmpty() && method !in setOf("GET", "HEAD")) {
+                        doOutput = true
+                        outputStream.use { it.write(body) }
+                    }
+                }
+                val code = conn!!.responseCode
+                if (code in 300..399) {
+                    val next = conn!!.getHeaderField("Location")
+                        ?.let { loc -> runCatching { java.net.URL(current, loc) }.getOrNull() }
+                    conn!!.disconnect()
+                    conn = null
+                    if (next == null || !allowed(next)) throw IllegalArgumentException("redirect outside allowlist")
+                    current = next
+                    return@repeat
+                }
+                val out = (if (code in 200..299) conn!!.inputStream else runCatching { conn!!.errorStream }.getOrNull())
+                    ?.use { it.readBytes() } ?: ByteArray(0)
+                val ct = conn!!.contentType ?: "application/octet-stream"
+                send(socket, code, if (ct.contains("charset")) ct else "$ct; charset=utf-8", out)
+                return
+            }
+            send(socket, 502, "application/json",
+                JSONObject().put("ok", false).put("error", "proxy redirect limit").toString().toByteArray(Charsets.UTF_8))
+        } catch (e: Exception) {
+            send(socket, 502, "application/json",
+                JSONObject().put("ok", false).put("error", "proxy failed: ${e.message ?: e.javaClass.simpleName}")
+                    .toString().toByteArray(Charsets.UTF_8))
         } finally {
             conn?.disconnect()
         }
@@ -1002,6 +1163,75 @@ class LocalDshHost(private val context: Context) {
         } catch (e: Exception) {
             // 不回显异常文本：其中可能带 URL query 或上游响应片段。
             sendProxyError(socket, "platform proxy failed")
+        }
+    }
+
+    /**
+     * 流式上游代理：头一旦发出就逐块回传，绝不整包缓冲。
+     * 对话是 SSE（一次生成可持续数十秒），缓冲会让客户端拿不到增量，
+     * 30 秒读超时也会把长生成切断。
+     */
+    private fun serveStreamingProxy(socket: Socket, lines: List<String>, bodyBytes: ByteArray, target: UpstreamRequest) {
+        var conn: java.net.HttpURLConnection? = null
+        var headersSent = false
+        try {
+            conn = (java.net.URL(target.url).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = target.method
+                connectTimeout = 15_000
+                readTimeout = 180_000
+                instanceFollowRedirects = false
+            }
+            val hopByHop = setOf(
+                "host", "connection", "content-length", "transfer-encoding", "accept-encoding",
+                "proxy-connection", "keep-alive", "upgrade", "te", "trailer",
+            )
+            lines.drop(1).forEach { line ->
+                val i = line.indexOf(':')
+                if (i <= 0) return@forEach
+                val name = line.substring(0, i).trim()
+                val value = line.substring(i + 1).trim()
+                if (name.lowercase() !in hopByHop && value.isNotEmpty()) {
+                    conn!!.setRequestProperty(name, value)
+                }
+            }
+            if (target.method in setOf("POST", "PUT", "PATCH")) {
+                conn!!.doOutput = true
+                conn!!.outputStream.use { it.write(bodyBytes) }
+            }
+            val status = conn!!.responseCode
+            val contentType = conn!!.contentType ?: "application/octet-stream"
+            val header = buildString {
+                append("HTTP/1.1 $status OK\r\n")
+                append("Content-Type: $contentType\r\n")
+                append("Cache-Control: no-store\r\n")
+                append("Access-Control-Allow-Origin: *\r\n")
+                // 不写 Content-Length：close-delimited，客户端读到 EOF 即结束。
+                append("Connection: close\r\n\r\n")
+            }.toByteArray()
+            val out = socket.getOutputStream()
+            out.write(header)
+            out.flush()
+            headersSent = true
+            val input = if (status < 400) conn!!.inputStream else conn!!.errorStream
+            if (input != null) {
+                val buffer = ByteArray(8 * 1024)
+                input.use { stream ->
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        out.flush()
+                    }
+                }
+            }
+            out.flush()
+        } catch (e: java.net.SocketTimeoutException) {
+            if (!headersSent) sendProxyError(socket, "platform proxy timed out") else runCatching { socket.close() }
+        } catch (e: Exception) {
+            if (!headersSent) sendProxyError(socket, "platform proxy failed") else runCatching { socket.close() }
+        } finally {
+            runCatching { conn?.disconnect() }
+            runCatching { socket.close() }
         }
     }
 
@@ -1275,7 +1505,8 @@ class LocalDshHost(private val context: Context) {
                             return
                         }
                         proxy != null -> {
-                            serveProxy(s, lines, bodyBytes, proxy)
+                            if (proxy.streaming) serveStreamingProxy(s, lines, bodyBytes, proxy)
+                            else serveProxy(s, lines, bodyBytes, proxy)
                             return
                         }
                         method == "POST" && path == "/api/vfs/save" -> {
@@ -1387,6 +1618,8 @@ class LocalDshHost(private val context: Context) {
                             servePypiProxy(s, parseQuery(rawPath)["url"], headerValue("Accept"))
                             return
                         }
+                        // 通用同源外部请求代理暂不启用（bundle 加载 401 待定位）。
+                        // serveHttpProxy 保留在文件中，待确认 boot 不受影响后再挂接。
                         // 收尾 turn 的 DeliverablesTail 会请求该只读路由；设备端没有
                         // 桌面文件管理器，返回明确的不可用元数据，避免页面报
                         // "无法读取主机桌面信息"。同源请求，不带本地 token。
@@ -1402,6 +1635,10 @@ class LocalDshHost(private val context: Context) {
                         method == "GET" || method == "HEAD" -> {
                             if (path == "/api/session.export") {
                                 serveExport(s, rawPath, method == "HEAD")
+                                return
+                            }
+                            if (isFileRoute(path)) {
+                                serveFile(s, rawPath, method == "HEAD")
                                 return
                             }
                             reusable = respondStatic(s, path, method == "HEAD", keepAlive = useKeepAlive)
@@ -1800,28 +2037,13 @@ class LocalDshHost(private val context: Context) {
                 } else pluginReload()
                 return respondOk(socket, rpcId, value, keepAlive)
             }
-            // Git spec 的插件安装：桌面 plugin-manager 在设备上依赖 pnpm/git（execa stub 不可用）。
-            // 只拦截 Git 形式，npm spec 仍走既有链路；结果形状映射成插件页的 inspect/ChangeResult。
+            // DSH 原生 plugin-manager 的两个 RPC：Worker 里没有 pnpm / git / execa，npm、Git 与
+            // 本地目录三种 spec 全部由设备端适配器接管（Git 走 HTTP 归档，目录走工作区安装）。
+            // 返回值是 DSH 的 PluginSpecInspection / ChangeResult 形状，Worker 侧会校验。
             if (rpcMethod == "pluginManager/inspect" || rpcMethod == "pluginManager/installBundle") {
                 val args = payload.optJSONObject("args") ?: payload
                 val spec = args.optString("spec").ifBlank { args.optString("packageName") }
-                val inspection = pluginAdapter.gitInspection(spec)
-                if (inspection != null) {
-                    val value = if (rpcMethod == "pluginManager/inspect") {
-                        val meta = inspection.optJSONObject("plugin") ?: JSONObject()
-                        JSONObject()
-                            .put("status", "accepted")
-                            .put("kind", "git")
-                            .put("name", meta.optString("name"))
-                            .put("version", meta.optString("version"))
-                            .put("bundle", JSONObject.NULL)
-                            .put("registry", JSONObject.NULL)
-                            .put("host", inspection.optJSONObject("adaptation")?.optString("host").orEmpty())
-                    } else {
-                        pluginAdapter.asGitChangeResult(pluginAdapter.install(spec, args))
-                    }
-                    return respondOk(socket, rpcId, value, keepAlive)
-                }
+                return respondOk(socket, rpcId, pluginAdapter.deviceManagerRpc(rpcMethod, spec, args), keepAlive)
             }
             if (deviceTypert.supports(rpcMethod)) {
                 val args = payload.optJSONObject("args") ?: payload
@@ -1855,7 +2077,7 @@ class LocalDshHost(private val context: Context) {
                     val path = payload.optString("path", "").ifBlank { shell.appHome() }
                     JSONObject().put("entries", shell.listDir(path))
                 }
-                else -> engine.handle(rpcMethod, payload)
+                else -> engine.handle(rpcMethod, capabilityArgs)
             }
             return respondOk(socket, rpcId, value, keepAlive)
         } catch (e: DshHostEngine.RpcException) {
@@ -1910,6 +2132,108 @@ class LocalDshHost(private val context: Context) {
             if (body.isNotEmpty()) write(body)
             flush()
         }
+    }
+
+    /**
+     * 判断请求路径是否是文件读取路由。
+     *
+     * 预览页的 document.baseURI 是 `/preview-app/preview.html`，页面按 base 拼出的
+     * 相对地址会落成 `/preview-app/preview.html/api/file?path=...`；插件同源请求
+     * 也可能带页面前缀。两种拼写都归到同一条路由。
+     */
+    private fun isFileRoute(path: String): Boolean {
+        if (path == "/api/file") return true
+        val at = path.lastIndexOf("/api/file")
+        if (at <= 0) return false
+        return path.substring(at) == "/api/file"
+    }
+
+    /**
+     * `GET/HEAD /api/file?path=<绝对路径>[&v=<版本>]`：设备工作区文件的读取端点。
+     *
+     * DSH 客户端的「文件展示 / 文档预览 / 附件下载」都走这条路由（见
+     * `packages/util/workspace-path` 的 fileMediaUrl）。设备内宿主此前没有这条路由，
+     * 静态兜底一律回 204，于是所有文档预览与图片渲染都变成空白。
+     *
+     * 路径解析必须与工具侧同一套边界：VFS 工作区别名（/dsh/workspace、/dsh/<name>）
+     * 先折成工作区相对路径，绝对路径则必须在任一已授权 SAF 根之下。
+     */
+    private fun serveFile(socket: Socket, rawPath: String, headOnly: Boolean) {
+        val query = parseQuery(rawPath)
+        val requested = query["path"]?.trim().orEmpty()
+        if (requested.isEmpty()) {
+            send(socket, 400, "text/plain", "missing path".toByteArray())
+            return
+        }
+        if (requested.contains('\u0000')) {
+            send(socket, 400, "text/plain", "absolute path required".toByteArray())
+            return
+        }
+        val file = resolveReadableFile(requested)
+        if (file == null) {
+            send(socket, 404, "text/plain", "not found".toByteArray())
+            return
+        }
+        if (!file.isFile) {
+            send(socket, 403, "text/plain", "not a regular file".toByteArray())
+            return
+        }
+        val size = file.length()
+        if (size > MAX_FILE_BYTES) {
+            send(socket, 413, "text/plain", "file exceeds byte limit".toByteArray())
+            return
+        }
+        val bytes = try {
+            if (headOnly) ByteArray(0) else file.readBytes()
+        } catch (e: Exception) {
+            send(socket, 404, "text/plain", "not found".toByteArray())
+            return
+        }
+        send(socket, 200, mimeOfFile(file), bytes)
+    }
+
+    /**
+     * 把请求路径解析成真实可读文件；越界或不存在返回 null。
+     *
+     * 三种拼写都接受：VFS 工作区别名（/dsh/workspace/x、/dsh/<name>/x）、
+     * 工作区相对路径（x）、以及工作区内的绝对路径（/storage/emulated/0/mods/x）。
+     * 绝对路径必须落在某个已授权 SAF 根之下，否则一律拒绝。
+     */
+    private fun resolveReadableFile(requested: String): File? {
+        val relative = DeviceWorkspacePaths.workspaceRelative(requested)
+        if (relative != null) {
+            val root = DirectoryPicker.selectedPath()?.takeIf { it.isNotBlank() && !it.startsWith("content://") }
+                ?: return null
+            val base = runCatching { File(root).canonicalFile }.getOrNull() ?: return null
+            val target = if (relative == ".") base else File(base, relative)
+            val canonical = runCatching { target.canonicalFile }.getOrNull() ?: return null
+            return canonical.takeIf { it.path == base.path || it.path.startsWith(base.path + File.separator) }
+        }
+        if (!requested.startsWith("/")) {
+            // 相对路径按当前工作区解析。
+            val root = DirectoryPicker.selectedPath()?.takeIf { it.isNotBlank() && !it.startsWith("content://") }
+                ?: return null
+            val base = runCatching { File(root).canonicalFile }.getOrNull() ?: return null
+            val target = File(base, requested)
+            val canonical = runCatching { target.canonicalFile }.getOrNull() ?: return null
+            return canonical.takeIf { it.path == base.path || it.path.startsWith(base.path + File.separator) }
+        }
+        // 绝对路径：必须位于某个已授权工作区根之下（canonical 判定，防符号链接逃逸）。
+        val roots = DirectoryPicker.authorizedPaths()
+            .filter { it.isNotBlank() && !it.startsWith("content://") }
+            .mapNotNull { runCatching { File(it).canonicalPath }.getOrNull() }
+        if (roots.isEmpty()) return null
+        val canonical = runCatching { File(requested).canonicalFile }.getOrNull() ?: return null
+        val inside = roots.any { canonical.path == it || canonical.path.startsWith(it + File.separator) }
+        return canonical.takeIf { inside }
+    }
+
+    /** 依据扩展名判定 MIME；未知扩展名按二进制流处理。 */
+    private fun mimeOfFile(file: File): String {
+        val ext = file.extension.lowercase()
+        if (ext.isEmpty()) return "application/octet-stream"
+        val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        return mime?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
     }
 
     /** 返回 true 表示响应已按 keep-alive 发出，调用方可在同一 socket 上继续读取下一请求。 */
@@ -1999,6 +2323,8 @@ class LocalDshHost(private val context: Context) {
         private const val WIRELESS_SETTINGS_REQUEST_CODE = 2004
         private const val TAG = "LocalDshHost"
         private const val PORT = 3080
+        /** 无障碍自愈的最小间隔：10 分钟一次，避免在系统确实拒绝时反复写设置。 */
+        private const val A11Y_HEAL_INTERVAL_MS = 10 * 60_000L
         /** keep-alive 空闲超时：到期释放被占住的线程，避免 cachedThreadPool 无限膨胀。 */
         private const val SOCKET_IDLE_TIMEOUT_MS = 30_000
         /**
@@ -2013,6 +2339,11 @@ class LocalDshHost(private val context: Context) {
         /** webfetch 默认仍只回 256 KiB；结构化索引源可显式提高，但上限固定为 8 MiB。 */
         private const val WEBFETCH_DEFAULT_MAX_BYTES = 256 * 1024
         private const val WEBFETCH_MAX_BYTES = 8 * 1024 * 1024
+        /**
+         * /api/file 单文件读取上限：与 DSH 附件的 maxImageBytes 默认值（32 MiB）同量级，
+         * 覆盖文档预览与图片渲染，超出时明确回 413 而不是把内存读满。
+         */
+        private const val MAX_FILE_BYTES = 32 * 1024 * 1024
 
         /** 无需本机凭证的最小只读集合；其余一律视为提权 RPC。 */
         private val PUBLIC_RPCS = setOf(
@@ -2041,6 +2372,13 @@ class LocalDshHost(private val context: Context) {
         /** WorkBuddy 插件 OAuth 的同源代理前缀，只放行插件 API 路径到 codebuddy.cn。 */
         private const val WORKBUDDY_PROXY_PREFIX = "/api/workbuddy/v2/plugin/"
         private const val WORKBUDDY_GLOBAL_PROXY_PREFIX = "/api/workbuddy-global/v2/plugin/"
+        /** WorkBuddy 全量上游代理前缀：/api/wb-upstream/<host>/<path>。 */
+        private const val WB_UPSTREAM_PREFIX = "/api/wb-upstream/"
+        /** 允许经代理访问的 WorkBuddy 上游主机；其余一律不转发。 */
+        private val WB_UPSTREAM_HOSTS = setOf(
+            "www.codebuddy.cn", "codebuddy.cn", "copilot.tencent.com",
+            "www.workbuddy.ai", "workbuddy.ai", "codebuddy.ai", "wb.tencentbuddy.com",
+        )
         /** 代理白名单校验：原实现每次请求新建，正则本身是进程内常量。 */
         private val HARNESS_TAIL_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
     }

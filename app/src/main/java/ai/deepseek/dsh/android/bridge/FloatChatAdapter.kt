@@ -65,10 +65,14 @@ internal class FloatChatAdapter(
         ) {
             items.add(ChatItem("user", optimistic, ""))
         }
+        // 签名必须计入长度：take(160) 只看前缀，流式增长（前 160 字不变、
+        // 后面持续追加）会被误判为无变化，气泡冻结在 160 字符处不再更新。
         val signature = buildString {
             for (item in items) {
                 append(item.role[0]).append(':')
+                    .append(item.text.length).append('#')
                     .append(item.text.take(160)).append('\u0001')
+                    .append(item.thinking.length).append('#')
                     .append(item.thinking.take(160)).append('\u0000')
             }
         }
@@ -79,6 +83,9 @@ internal class FloatChatAdapter(
     }
 
     private fun rebuild(items: List<ChatItem>) {
+        // 只有用户本来就在底部才自动跟随；正在上滑回看历史时不打断（流式
+        // 450ms 一 rebuild，无条件 fullScroll 会把用户按死在底部）。
+        val atBottom = scrollView.width == 0 || !scrollView.canScrollVertically(1)
         container.removeAllViews()
         roles.clear()
         if (items.isEmpty()) {
@@ -100,13 +107,23 @@ internal class FloatChatAdapter(
         for ((index, item) in items.withIndex()) {
             val row = inflater.inflate(R.layout.float_chat_item, container, false) as LinearLayout
             val bubble = row.findViewById<TextView>(R.id.floatBubble)
-            bubble.text = item.text
-            styleBubble(bubble, item.role)
-
             val block = row.findViewById<View>(R.id.floatThinkingBlock)
             val header = row.findViewById<TextView>(R.id.floatThinkingHeader)
             val body = row.findViewById<TextView>(R.id.floatThinkingBody)
+
+            // 只有思维链、没有正文的消息不画空气泡：空 TextView 带上底色后会变成
+            // 一颗没有文字的小药丸，看起来像渲染失败。
+            if (item.text.isNotBlank()) {
+                bubble.visibility = View.VISIBLE
+                bubble.text = item.text
+                styleBubble(bubble, item.role)
+            } else {
+                bubble.visibility = View.GONE
+            }
+
             if (item.thinking.isNotBlank()) {
+                // 布局里思维链块默认 gone，必须显式置为可见，否则思维链永远不显示。
+                block.visibility = View.VISIBLE
                 styleThinking(block, header, body)
                 body.text = item.thinking
                 val expanded = index in expandedThinking
@@ -131,7 +148,7 @@ internal class FloatChatAdapter(
             container.addView(row)
             roles.add(item.role)
         }
-        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+        if (atBottom) scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun styleBubble(view: TextView, role: String) {

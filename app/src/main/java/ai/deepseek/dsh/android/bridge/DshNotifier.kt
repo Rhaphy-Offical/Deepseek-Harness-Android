@@ -112,6 +112,13 @@ object DshNotifier {
     @Volatile private var appContext: Context? = null
     @Volatile private var eventSink: ((JSONObject) -> Unit)? = null
     @Volatile private var dynamicReceiver: BroadcastReceiver? = null
+    /** D16：最近一次解析 actions 时被丢弃的条目标题，供 publish/update 在信封里显式回报。 */
+    @Volatile private var lastInvalidActions: List<String> = emptyList()
+    /**
+     * D17：最近一次「通知动作/回复广播没有成功入队」的原因。
+     * 为空表示没有发生过失败；status 会把它放进 pendingError，AI 才能知道回复为什么没进来。
+     */
+    @Volatile private var pendingError: String? = null
 
     /** 必须在进程存在时调用一次（Application/MainActivity/宿主均可）。重复调用安全。 */
     fun bind(context: Context) {
@@ -155,6 +162,8 @@ object DshNotifier {
         val id = if (payload.has("id")) payload.optInt("id") else nextId.getAndIncrement()
 
         val actions = parseActions(payload)
+        val droppedActions = lastInvalidActions
+        lastInvalidActions = emptyList()
         val hasReply = actions.any { it.replyLabel != null }
         val spec = Spec(
             key = key,
@@ -176,6 +185,8 @@ object DshNotifier {
         ok(
             "key" to key, "id" to id, "title" to title, "body" to body,
             "actions" to JSONArray().also { arr -> spec.actions.forEach { arr.put(it.toJson()) } },
+            "actionCount" to spec.actions.size,
+            "droppedActions" to JSONArray().also { arr -> droppedActions.forEach { arr.put(it) } },
             "ongoing" to spec.ongoing, "autoCancel" to spec.autoCancel,
             "postedAtMs" to spec.postedAtMs,
         )
@@ -195,6 +206,8 @@ object DshNotifier {
         val old = findSpec(payload)
             ?: return fail("NOT_FOUND", "找不到要更新的通知：请提供发布时返回的 key 或 id")
         val newActions = if (payload.has("actions")) parseActions(payload) else old.actions
+        val droppedActions = lastInvalidActions
+        lastInvalidActions = emptyList()
         val hasReply = newActions.any { it.replyLabel != null }
         val spec = old.copy(
             title = if (payload.has("title")) payload.optString("title").ifBlank { "DeepSeek Harness" } else old.title,
@@ -212,6 +225,8 @@ object DshNotifier {
         ok(
             "key" to spec.key, "id" to spec.id, "title" to spec.title, "body" to spec.body,
             "actions" to JSONArray().also { arr -> spec.actions.forEach { arr.put(it.toJson()) } },
+            "actionCount" to spec.actions.size,
+            "droppedActions" to JSONArray().also { arr -> droppedActions.forEach { arr.put(it) } },
             "updated" to true,
         )
         } catch (e: Exception) {
@@ -323,6 +338,8 @@ object DshNotifier {
             "channelId" to CHANNEL_ID,
             "activeCount" to snapshot.length(),
             "pendingCount" to pendingCount,
+            // D17：回复/点击广播没有入队时，这里必须能看出原因，而不是「pendingCount 一直是 0」。
+            "pendingError" to pendingError,
             "notifications" to snapshot,
         )
         if (!granted) {
@@ -378,6 +395,7 @@ object DshNotifier {
             pending.addLast(event)
             while (pending.size > MAX_PENDING) pending.removeFirst()
         }
+        pendingError = null // 成功入队，清掉上一次失败原因
         eventSink?.let { sink ->
             try { sink(event.toJson()) }
             catch (e: Exception) { Log.w(TAG, "event sink failed: ${e.message}") }
@@ -385,10 +403,24 @@ object DshNotifier {
         return event
     }
 
+    /**
+     * D17：广播收到了但没能变成一条 pending 事件时，把原因记下来。
+     * status() 会把它放进 pendingError，AI 才能区分「用户还没回复」和「回复丢了」。
+     */
+    fun reportPendingError(message: String) {
+        pendingError = message
+        Log.w(TAG, "pending error: $message")
+    }
+
     /** 把通知正文改成「已收到回复：…」并移除动作，给用户一个可见的确认。失败时静默（事件已经入队）。 */
     fun showReplyConfirmation(key: String, action: String, reply: String?) {
         val ctx = appContext ?: return
-        val spec = synchronized(lock) { specs[key] } ?: return
+        val spec = synchronized(lock) { specs[key] }
+        if (spec == null) {
+            // 进程重启后内存里的通知表已空，事件仍入队，但正文确认做不了。
+            reportPendingError("通知事件已入队，但通知 $key 已不在当前进程的通知表里（进程可能已重启）")
+            return
+        }
         val label = if (reply.isNullOrBlank()) "已触发动作：$action" else "已收到回复：$reply"
         val confirmed = spec.copy(
             body = label,
@@ -426,19 +458,70 @@ object DshNotifier {
         return null
     }
 
+    /**
+     * 解析自定义动作按钮。
+     *
+     * D16：旧实现只接受 `actions` 数组里的**对象**，字符串数组（`["确认","忽略"]`）
+     * 会被 `optJSONObject(i) ?: continue` 整条丢弃，用户自定义动作全部消失。
+     * 现在同时接受三种写法：
+     * - 字符串：`"确认"` → 标题即标题，key 自动派生；
+     * - 对象：`{title|key|label|id, replyLabel|replyHint}`，缺 key 时按标题派生；
+     * - 对象里只有 `replyLabel` 的动作会被忽略（它只是回复框提示，不是按钮）。
+     * 任何写法都不能被静默丢弃：无法解析的条目会记入 [invalidActions]，在 publish/update
+     * 的返回信封里显式暴露，让调用方知道少了哪几个动作。
+     */
     private fun parseActions(payload: JSONObject): List<Action> {
         val result = LinkedHashMap<String, Action>()
+        val invalid = mutableListOf<String>()
         payload.optJSONArray("actions")?.let { arr ->
             for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val a = Action.from(obj) ?: continue
-                result[a.key] = a
+                val raw = arr.opt(i)
+                when (raw) {
+                    is JSONObject -> {
+                        val title = raw.optString("title").ifBlank { raw.optString("label") }.trim()
+                        if (title.isEmpty()) {
+                            invalid.add("#$i")
+                        } else {
+                            val explicitKey = raw.optString("key").ifBlank { raw.optString("id") }.trim()
+                            val key = if (explicitKey.isEmpty()) deriveActionKey(title, result.keys)
+                            else explicitKey
+                            val replyLabel = raw.optString("replyLabel", raw.optString("replyHint")).trim()
+                            result[key] = Action(title, key, replyLabel.ifEmpty { null })
+                        }
+                    }
+                    is String -> {
+                        val title = raw.trim()
+                        if (title.isEmpty()) {
+                            invalid.add("#$i")
+                        } else {
+                            val key = deriveActionKey(title, result.keys)
+                            result[key] = Action(title, key, null)
+                        }
+                    }
+                    else -> invalid.add("#$i")
+                }
             }
         }
         payload.optString("replyLabel").trim().takeIf { it.isNotEmpty() }?.let { label ->
             if (!result.containsKey("reply")) result["reply"] = Action("回复", "reply", label)
         }
+        if (invalid.isNotEmpty()) lastInvalidActions = invalid
         return result.values.toList()
+    }
+
+    /** 由标题派生稳定且唯一的动作 key（同名按钮自动加序号后缀）。 */
+    private fun deriveActionKey(title: String, existing: Set<String>): String {
+        val base = title.lowercase()
+            .replace(Regex("[^a-z0-9\\u4e00-\\u9fa5]+"), "_")
+            .trim('_')
+            .ifEmpty { "action" }
+        var key = base
+        var n = 2
+        while (existing.contains(key)) {
+            key = "${base}_$n"
+            n++
+        }
+        return key
     }
 
     private fun findSpec(payload: JSONObject): Spec? {

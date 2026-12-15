@@ -179,7 +179,7 @@ class PluginAutoAdapter(
     }
 
     /** 把适配器的安装结果映射成插件页期望的 ChangeResult（设备侧 overlay 需重载后激活）。 */
-    fun asGitChangeResult(result: JSONObject): JSONObject {
+    fun asChangeResult(result: JSONObject): JSONObject {
         val plugin = result.optJSONObject("plugin") ?: JSONObject()
         val name = plugin.optString("name")
         val version = plugin.optString("version")
@@ -213,6 +213,122 @@ class PluginAutoAdapter(
                 .put("output", result.optString("message"))
                 .put("truncated", false)
                 .put("logPath", result.optString("logPath").ifBlank { "" }))
+    }
+
+    // ---------------------------------------------------------------- 设备端 plugin-manager RPC
+
+    /**
+     * 设备端接管 DSH 原生 plugin-manager 的两个 RPC（`pluginManager/inspect`、
+     * `pluginManager/installBundle`）。
+     *
+     * Worker 里没有 pnpm / git / execa：桌面链路在 `runProfilePnpm` 里就会失败。设备侧三种
+     * spec 都有适配——registry 与 Git 走 [install]（npm registry tarball / GitHub·GitLab 的
+     * HTTP 归档），本地目录走 [installFromWorkspace]。
+     *
+     * 返回值严格对齐 DSH 的 `PluginSpecInspection` / `ChangeResult`：Worker 侧
+     * `device-bridge.ts` 会按这两个形状校验，读不懂一律按失败处理，因此这里不伪造成功。
+     */
+    fun deviceManagerRpc(method: String, spec: String, args: JSONObject): JSONObject {
+        val trimmed = spec.trim()
+        if (trimmed.isEmpty()) return inspectionRefusal("invalid-spec", "spec 不能为空")
+        return when (method) {
+            "pluginManager/inspect" -> deviceInspect(trimmed)
+            "pluginManager/installBundle" -> deviceInstall(trimmed, args)
+            else -> inspectionRefusal("unknown", "设备端不处理方法 $method")
+        }
+    }
+
+    /** 本地目录 spec：`file:` / `link:` 前缀或绝对路径（Worker 侧的 `/dsh/workspace/...` 也算）。 */
+    private fun pathSpecOf(spec: String): String? {
+        val stripped = spec.removePrefix("file:").removePrefix("link:")
+        return if (stripped != spec || stripped.startsWith("/")) stripped else null
+    }
+
+    private fun inspectionRefusal(problem: String, reason: String): JSONObject = JSONObject()
+        .put("status", "refused")
+        .put("problem", problem)
+        .put("reason", reason)
+
+    /** 适配器失败码 → DSH 的 PluginInspectProblem；不认识的码一律 unknown，不猜。 */
+    private fun inspectProblem(code: String): String = when (code) {
+        "invalid-spec", "invalid-name", "invalid-path", "path-invalid", "path-outside-workspace",
+        "workspace-not-selected", "workspace-not-file-backed", "workspace-unavailable", "not-a-directory" -> "invalid-spec"
+        "not-found" -> "not-found"
+        "network", "timeout" -> "network"
+        "invalid-manifest", "invalid-package" -> "not-a-package"
+        else -> "unknown"
+    }
+
+    /** 只读检查：目录读 manifest，Git 推导归档，registry 查元数据；都不下载、不落盘。 */
+    private fun deviceInspect(spec: String): JSONObject {
+        val path = pathSpecOf(spec)
+        if (path != null) {
+            val dir = try {
+                resolveWorkspacePluginDir(path)
+            } catch (e: AdapterException) {
+                return inspectionRefusal(inspectProblem(e.failureCode), e.message ?: "路径解析失败")
+            }
+            val manifestFile = File(dir, "package.json")
+            if (!manifestFile.isFile) return inspectionRefusal("not-a-package", "目录没有 package.json：$path")
+            val manifest = try {
+                JSONObject(manifestFile.readText(Charsets.UTF_8))
+            } catch (t: Throwable) {
+                return inspectionRefusal("not-a-package", "package.json 不是合法 JSON：${t.message ?: t.javaClass.simpleName}")
+            }
+            val patch = manifest.optJSONObject("dsh")?.optJSONObject("bundle")?.optString("patch").orEmpty()
+            return JSONObject()
+                .put("status", "accepted")
+                .put("kind", "path")
+                .put("name", manifest.optString("name").ifBlank { dir.name })
+                .put("version", manifest.optString("version").ifBlank { JSONObject.NULL })
+                .put("description", manifest.optString("description", ""))
+                .put("bundle", patch.isNotBlank())
+                .put("registry", JSONObject.NULL)
+        }
+        val git = try {
+            parseGitSpec(spec)
+        } catch (e: AdapterException) {
+            return inspectionRefusal(inspectProblem(e.failureCode), e.message ?: "Git spec 解析失败")
+        }
+        if (git != null) {
+            return JSONObject()
+                .put("status", "accepted")
+                .put("kind", "git")
+                .put("name", git.repo)
+                .put("version", git.ref)
+                .put("bundle", JSONObject.NULL)
+                .put("registry", JSONObject.NULL)
+                .put("host", git.host)
+        }
+        val checked = check(spec)
+        val plugin = checked.optJSONObject("plugin") ?: JSONObject()
+        val error = checked.optJSONObject("error")
+        if (!checked.optBoolean("ok") || error != null) {
+            return inspectionRefusal(
+                inspectProblem(error?.optString("code").orEmpty()),
+                error?.optString("message").orEmpty().ifBlank { checked.optString("message") },
+            )
+        }
+        val rawBundle = plugin.opt("bundle")
+        return JSONObject()
+            .put("status", "accepted")
+            .put("kind", "registry")
+            .put("name", plugin.optString("name"))
+            .put("version", plugin.optString("version"))
+            .put("description", plugin.optString("description", ""))
+            .put("bundle", if (rawBundle is String && rawBundle.isNotBlank()) true else JSONObject.NULL)
+            .put("registry", JSONObject.NULL)
+    }
+
+    /** 安装：目录走工作区安装，其余走 registry / Git 归档；结果统一映射成 ChangeResult。 */
+    private fun deviceInstall(spec: String, args: JSONObject): JSONObject {
+        val path = pathSpecOf(spec)
+        val result = if (path != null) {
+            installFromWorkspace(path, JSONObject().put("name", args.optString("name")))
+        } else {
+            install(spec, args)
+        }
+        return asChangeResult(result)
     }
 
     private class AdapterException(
@@ -716,8 +832,11 @@ class PluginAutoAdapter(
             fail("invalid-path", "插件路径为空或含非法字符")
         }
         val root = workspaceRoot()
+        // 走统一别名解析：兼容 /dsh/workspace、/dsh/<工作区别名> 与重复斜杠；
+        // 旧 startsWith("/dsh/workspace") 会把 /dsh/workspacefoo 误当作工作区别名并切错路径。
+        val relative = DeviceWorkspacePaths.workspaceRelative(text)
         val candidate = when {
-            text.startsWith("/dsh/workspace") -> File(root, text.removePrefix("/dsh/workspace").trimStart('/'))
+            relative != null -> if (relative == ".") root else File(root, relative)
             text.startsWith("/") -> File(text)
             else -> File(root, text)
         }
@@ -791,8 +910,10 @@ class PluginAutoAdapter(
     }
 
     private fun localOverlayId(name: String, version: String): String {
-        val safe = "local-${name.replace('/', '_')}-$version".replace(Regex("[^A-Za-z0-9._@-]"), "_").take(80)
-        return safe.ifBlank { "local-plugin-" + UUID.randomUUID().toString().take(8) }
+        val base = name.replace('/', '_').replace(Regex("[^A-Za-z0-9._@-]"), "_").take(60)
+        val ver = version.replace(Regex("[^A-Za-z0-9._+-]"), "_").take(24)
+        return (if (ver.isNotBlank()) "$base@$ver" else base)
+            .ifBlank { "plugin-" + UUID.randomUUID().toString().take(8) }
     }
 
     // ---------------------------------------------------------------- spec / registry
@@ -1182,6 +1303,10 @@ class PluginAutoAdapter(
         return LowerResult(out.toString(), true)
     }
 
+    /** 客户端模块 bundle：页面侧 __ModuleLoader__ 装载的 CJS 工厂，不能做任何宿主改写。 */
+    private fun isClientModuleBundle(source: String): Boolean =
+        source.contains("__ModuleLoader__.load(") || source.contains("__ModuleLoader__.define(")
+
     private fun splitTopLevel(text: String): List<String> {
         val out = mutableListOf<String>()
         var depth = 0
@@ -1280,9 +1405,30 @@ class PluginAutoAdapter(
                 continue
             }
 
+            // 客户端 bundle（window.__ModuleLoader__.load({ id, factory: (require) => {...} })）
+            // 已经是浏览器可执行的 CJS 形态：任何 ESM 降级都会把 `"use strict";…exports…`
+            // 序言插到 factory 之外（顶层没有 exports → ReferenceError），并把注释里的
+            // `import { x } from 'y'` 改成 require 语句。这里整体原样透传。
+            if (isClientModuleBundle(String(content, Charsets.UTF_8))) {
+                files["node_modules/$packageName/$outputPath"] = content
+                log.step("客户端 bundle 原样透传：$path")
+                continue
+            }
+
             var text = String(content, Charsets.UTF_8)
             fun apply(name: String, fn: (String) -> RewriteResult) {
-                val result = fn(text)
+                val before = text
+                val result = fn(before)
+                // 安全网：任何改写器都不允许静默删掉大段源码。
+                // 历史事故：括号/花括号扫描器（protectWebServerRoutes、replaceStreamFileSend）
+                // 在正则字面量与模板串上跑偏时，会把「匹配到的区间」当成要替换的范围，
+                // 实测把 800KB 的模块删掉 580KB，产出的 overlay 直接编译失败（Unexpected token）。
+                // 这里按长度骤降兜底：改写后不足原文 70% 就整条放弃，如实记录告警。
+                if (result.patched > 0 && result.code.length < before.length * 7 / 10) {
+                    warnOnce("改写器 $name 输出长度骤降（${before.length} → ${result.code.length} 字节），已放弃该改写以免破坏模块")
+                    log.step("放弃改写器 $name：输出长度骤降（${before.length} → ${result.code.length}）")
+                    return
+                }
                 text = result.code
                 record(name, result.patched)
             }
@@ -1297,8 +1443,14 @@ class PluginAutoAdapter(
 
             val loweredResult = lowerEsm(text)
             if (loweredResult.rewritten) {
-                lowered.put(path)
-                text = loweredResult.code
+                // 同样的长度兜底：lowerEsm 只做逐行改写，正常输出与原文等长（±几 %）。
+                if (loweredResult.code.length < text.length / 2) {
+                    warnOnce("ESM 降级输出长度骤降（${text.length} → ${loweredResult.code.length} 字节），已放弃降级以免破坏模块")
+                    log.step("放弃 ESM 降级：输出长度骤降（${text.length} → ${loweredResult.code.length}）")
+                } else {
+                    lowered.put(path)
+                    text = loweredResult.code
+                }
             }
             // lowerEsm 会把原生 import 变成 require(...)，再跑一遍 CJS 形态的 stub。
             apply("stubNativeImportsCjs") { stubNativeImports(it) }
@@ -1578,7 +1730,14 @@ class PluginAutoAdapter(
             m.groupValues[1] + m.groupValues[2] + ".js" + m.groupValues[1]
         }
 
-        val vfsPath = "/dsh/workspace/plugins/$packageName/$path"
+        // 必须与 overlay 实际挂载路径一致（node_modules/<包名>/…）。此前误写
+        // /dsh/workspace/plugins/…：该目录在设备上不存在，凡用
+        // fileURLToPath(import.meta.url) 推导兄弟文件路径的插件（如
+        // dsh-our-free-model 读 src/providers/registry.json）装载后 import 即
+        // ENOENT，表现为「装载成功但无任何新增内容」。Worker module-loader
+        // 本就按真实 VFS 路径提供 import.meta.url，此改写只是把动态推导折叠
+        // 成字面量，路径必须指向文件真正所在。
+        val vfsPath = "/dsh/node_modules/$packageName/$path"
         val metaRe = Regex("""fileURLToPath\(\s*(?:import\.meta\.url|__dsh${'$'}meta\.url)\s*\)""")
         out = metaRe.replace(out) { patched++; JSONObject.quote(vfsPath) }
         return RewriteResult(out, patched)
@@ -1684,6 +1843,15 @@ function __dshNativeStub(name) {
      * 这里统一改名为 __dsh$<name>（连同文件中的标识符引用），跳过字符串与注释。
      */
     private fun shieldWrapperIdentifiers(source: String): RewriteResult {
+        // Self-contained bundlers (esbuild __commonJS / browserify module tables)
+        // own a local `module` parameter in every wrapped module. Shielding those
+        // files turns the parameter into __dsh$module while the helper that calls
+        // the wrapper still passes a plain module object, producing
+        // "__dsh$module is not defined" at runtime (e.g. dsh-our-free-model's
+        // vendored channel pack). Their module identifier is scoped and safe.
+        if (source.contains("__commonJS") || Regex("""(?m)^\s*var\s+modules\s*=\s*\{""").containsMatchIn(source)) {
+            return RewriteResult(source, 0)
+        }
         var out = source
         var patched = 0
         // require/exports 本来就是包装器参数、插件会正常调用，不能改名；
@@ -1843,18 +2011,30 @@ function __dshNativeStub(name) {
             // 并保留原缩进与 async 前缀；判断只依赖词法结构，不依赖插件名。
             val fnRe = Regex("""([ \t]*)(async[ \t]+)?function\s+(readJsonBody|readBody)\s*\([^)]*\)\s*\{""")
             val sb = StringBuilder()
+            // cursor 是「已写入 sb 的位置」，searchFrom 只负责继续找下一个候选。
+            // 旧实现两者共用一个游标：被跳过的候选区间既没有写进 sb，也不会被后续
+            // append 覆盖，于是每跳过一个 readJsonBody/readBody 就连带删掉它前面的一整段
+            // 源码（实测 864KB → 239KB，产出的 overlay 直接编译失败）。
             var cursor = 0
+            var searchFrom = 0
             while (true) {
-                val m = fnRe.find(out, cursor) ?: break
+                val m = fnRe.find(out, searchFrom) ?: break
                 val prefix = if (m.range.first == 0) "" else
                     out.substring(maxOf(0, m.range.first - 64), m.range.first).trimEnd()
                 if (prefix.isNotEmpty() && prefix.last() !in charArrayOf('=', ':', '(', '[', '{', ',', ';', '}')) {
-                    cursor = m.range.last + 1
+                    searchFrom = m.range.last + 1
                     continue
                 }
                 val end = matchingBraceEnd(out, m.range.last)
                 if (end == null) {
-                    cursor = m.range.last + 1
+                    searchFrom = m.range.last + 1
+                    continue
+                }
+                // 花括号扫描在模板串/正则上仍可能跑偏：一旦 end 指向很远的位置，
+                // 「替换函数体」就会删掉半个模块（实测 864KB → 239KB）。
+                // 真实的 readJsonBody/readBody 只有几十行，超过上限一律不改。
+                if (end - m.range.last > MAX_BODY_ADAPTER_FN_CHARS) {
+                    searchFrom = m.range.last + 1
                     continue
                 }
                 val indent = m.groupValues[1]
@@ -1875,6 +2055,7 @@ function __dshNativeStub(name) {
                 sb.append(out, cursor, m.range.first)
                 sb.append(lines.joinToString("\n") { line -> if (line.isEmpty()) line else indent + line })
                 cursor = end + 1
+                searchFrom = end + 1
                 patched++
             }
             sb.append(out, cursor, out.length)
@@ -1976,6 +2157,8 @@ if (typeof globalThis.SharedArrayBuffer !== 'function') {
             }
         }
         if (end < 0) return RewriteResult(source, 0)
+        // 花括号扫描同样不识别正则字面量；跑偏时 end 会指向很远的位置，整段函数体会被替换掉。
+        if (end - first.range.first > MAX_SENDFILE_BODY_CHARS) return RewriteResult(source, 0)
         val body = source.substring(first.range.first, end)
         if (!body.contains("createReadStream") || !body.contains(".pipe(res)")) return RewriteResult(source, 0)
         val headerEnd = source.indexOf('{', first.range.first)
@@ -2082,7 +2265,10 @@ if (typeof globalThis.SharedArrayBuffer !== 'function') {
             val first = args.firstOrNull()
             val isFunction = args.startsWith("(") || args.startsWith("function") || args.startsWith("async") ||
                 (first != null && (first.isLetter() || first == '_' || first == '$') && args.contains("=>"))
-            if (close == null || !isFunction) {
+            // 括号扫描器不识别正则字面量与模板串里的括号；一旦跑偏，close 会指向很远的位置，
+            // 「摘掉 listener 实参」就变成删掉半个模块。listener 真实长度只有几行，超过上限一律不改。
+            val span = if (close == null) -1 else close - open
+            if (close == null || !isFunction || span > MAX_LISTENER_ARG_CHARS) {
                 out.append(source, cursor, at + needle.length)
                 cursor = at + needle.length
                 continue
@@ -2870,11 +3056,89 @@ function dshAndroidAdaptWorkerRequest(entry) {
         dir.delete()
     }
 
+    // ---------------------------------------------------------------- 已安装 overlay 迁移
+
+    /**
+     * Repair overlays installed before the import.meta.url fix: those plugins
+     * hard-code `/dsh/workspace/plugins/<name>/` to locate sibling JSON/assets,
+     * but the overlay mounts at `/dsh/node_modules/<name>/`, so activation fails
+     * with ENOENT and the UI shows no new content. Rewrites the stale literal in
+     * every JS entry of every installed overlay. Idempotent and marker-guarded.
+     * @return number of overlays actually rewritten.
+     */
+    fun migrateInstalledOverlays(): Int {
+        val root = File(context.filesDir, "plugin-overlays")
+        val registryFile = File(root, "registry.json")
+        if (!registryFile.isFile) return 0
+        val marker = File(root, ".vfs-path-migration-v4")
+        if (marker.isFile) return 0
+        val registry = try { JSONObject(registryFile.readText()) } catch (_: Exception) { return 0 }
+        var migrated = 0
+        synchronized(REGISTRY_LOCK) {
+            for (id in registry.keys().asSequence().toList()) {
+                val entry = registry.optJSONObject(id)
+                if (entry != null && migrateOneOverlay(root, entry, id)) migrated++
+            }
+            try { marker.writeText("done") } catch (_: Exception) {}
+        }
+        return migrated
+    }
+
+    /** @return true when this overlay was actually rewritten. */
+    private fun migrateOneOverlay(root: File, entry: JSONObject, id: String): Boolean {
+        val pluginName = entry.optString("name").ifBlank { return false }
+        val overlayFile = File(File(root, id), "overlay.tar.gz")
+        if (!overlayFile.isFile) return false
+        return try {
+            val files: MutableMap<String, ByteArray> = java.io.FileInputStream(overlayFile).use {
+                LinkedHashMap(extractTarGzStream(it))
+            }
+            val escapedName = pluginName.replace("/", "\\/")
+            val wrongForms = listOf(
+                "/dsh/workspace/plugins/$pluginName/",
+                "/dsh\\/workspace\\/plugins\\/$escapedName\\/",
+            )
+            val right = "/dsh/node_modules/$pluginName/"
+            val rightEscaped = "/dsh\\/node_modules\\/$escapedName\\/"
+            var changed = 0
+            for ((path, bytes) in files.entries.toList()) {
+                if (!path.endsWith(".js")) continue
+                var text = String(bytes, Charsets.UTF_8)
+                val before = text
+                text = text.replace(wrongForms[0], right).replace(wrongForms[1], rightEscaped)
+                if (text == before) continue
+                files[path] = text.toByteArray(Charsets.UTF_8)
+                changed++
+            }
+            if (changed == 0) return false
+            val tmp = File(overlayFile.parentFile, "overlay.tar.gz.migrating")
+            java.io.BufferedOutputStream(java.io.FileOutputStream(tmp)).use { fileOut ->
+                GZIPOutputStream(fileOut).use { gzip ->
+                    for ((name, data) in files.toSortedMap()) writeTarEntry(gzip, name, data)
+                    gzip.write(ByteArray(TAR_BLOCK * 2))
+                }
+            }
+            if (!overlayFile.delete() || !tmp.renameTo(overlayFile)) {
+                tmp.delete()
+                false
+            } else {
+                android.util.Log.i("PluginAutoAdapter", "migrated overlay $id: rewrote $changed JS files (workspace/plugins -> node_modules)")
+                true
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("PluginAutoAdapter", "overlay migration failed for $id: ${e.message}")
+            false
+        }
+    }
+
     // ---------------------------------------------------------------- 注册表
 
+    /** F11：overlay id 直接使用 package.json 的 name@version（作用域 / → _），不再加 auto-/local- 前缀或伪造版本。 */
     private fun overlayId(name: String, version: String): String {
-        val safe = "auto-${name.replace('/', '_')}-$version".replace(Regex("[^A-Za-z0-9._@-]"), "_").take(80)
-        return safe.ifBlank { "auto-plugin-" + UUID.randomUUID().toString().take(8) }
+        val base = name.replace('/', '_').replace(Regex("[^A-Za-z0-9._@-]"), "_").take(60)
+        val ver = version.replace(Regex("[^A-Za-z0-9._+-]"), "_").take(24)
+        return (if (ver.isNotBlank()) "$base@$ver" else base)
+            .ifBlank { "plugin-" + UUID.randomUUID().toString().take(8) }
     }
 
     /** 写入 PluginOverlayStore 的注册表，使既有 `/api/plugin-overlays` 路由直接可见。 */
@@ -2935,7 +3199,8 @@ function dshAndroidAdaptWorkerRequest(entry) {
                 JSONObject()
             }
             // 同一个插件只能有一个 overlay 提供 home/cordis.patch.yml 的挂载行；
-            // 本地工作区安装与 npm 安装分别用 local-/auto- 前缀，若不互相替换，
+            // 同一包的本地安装与 npm 安装共用同一个 name@version id：安装/卸载时互相替换，
+            // 不再并存 local-/auto- 两套 overlay。
             // 注册表会同时存在两条 insert，Cordis 重载时重复挂载 fail-fast，
             // 表象就是插件从设置与侧栏消失。
             val duplicates = registry.keys().asSequence()
@@ -3066,6 +3331,12 @@ function dshAndroidAdaptWorkerRequest(entry) {
         const val MAX_CLOSURE_DEPTH = 2
         const val MAX_CLOSURE_BYTES = 48L * 1024 * 1024
         const val TAR_BLOCK = 512
+        /** createServer(<listener>) 的实参长度上限；超过即认为括号扫描跑偏，不改写。 */
+        const val MAX_LISTENER_ARG_CHARS = 8_192
+        /** sendFile 函数体的替换上限；超过即认为花括号扫描跑偏，不改写。 */
+        const val MAX_SENDFILE_BODY_CHARS = 32_768
+        /** readJsonBody/readBody 函数体的替换上限；超过即认为花括号扫描跑偏，不改写。 */
+        const val MAX_BODY_ADAPTER_FN_CHARS = 16_384
         const val FALLBACK_HOME_PATCH = "- id: session-persistence-jsonl\n  config:\n    compression: none\n"
     }
 }

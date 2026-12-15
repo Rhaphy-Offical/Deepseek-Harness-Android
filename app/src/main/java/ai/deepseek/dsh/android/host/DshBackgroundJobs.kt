@@ -2,6 +2,7 @@ package ai.deepseek.dsh.android.host
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
@@ -12,20 +13,40 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * 注意：exec 是同步接口，运行中的任务只有等 exec 返回才能看到输出；若需要 kill 时
  * 强杀真实进程，exec 所在的线程可调用 [registerProcess] 登记 Process 句柄。
+ *
+ * D10：任务状态与输出必须落盘。宿主进程被杀/应用重启后，job_list / job_output 仍要
+ * 能查到上一次会话真实跑过的任务，而不是返回空列表让人误以为「从没跑过」。
+ * 因此每个任务在 [persistDir] 下写一份 `job-<id>.json`：
+ *  - 任务启动即写 running；
+ *  - 任务结束写最终状态与退出码；
+ *  - 输出（截断到 [MAX_OUTPUT_CHARS]）一并落盘；
+ *  - 重启时读回，并把仍在 running 的任务标记为 interrupted —— 进程已经不存在，
+ *    谎称 running 会让调用方一直等待一个永远不会结束的任务。
  */
-class DshBackgroundJobs(private val exec: (command: String, cwd: String?) -> DeviceShell.Result) {
+class DshBackgroundJobs(
+    private val exec: (command: String, cwd: String?) -> DeviceShell.Result,
+    /** 落盘目录；为 null 时不落盘（仅内存），例如没有可用工作区的场景。 */
+    private val persistDir: File? = null,
+) {
 
     private class Job(
         val id: String,
         val command: String,
         val label: String?,
         val startedAt: Long,
+        val cwd: String? = null,
     ) {
         @Volatile
         var status: String = "running"
 
         @Volatile
         var finishedAt: Long? = null
+
+        @Volatile
+        var exitCode: Int? = null
+
+        @Volatile
+        var backend: String? = null
 
         @Volatile
         var process: Process? = null
@@ -45,14 +66,19 @@ class DshBackgroundJobs(private val exec: (command: String, cwd: String?) -> Dev
     @Volatile
     private var closed = false
 
+    init {
+        restorePersisted()
+    }
+
     /** 启动任务，立即返回 job id。 */
     fun start(command: String, cwd: String?, label: String? = null): String {
-        val job = Job("job-" + seq.getAndIncrement(), command, label, System.currentTimeMillis())
+        val job = Job("job-" + seq.getAndIncrement(), command, label, System.currentTimeMillis(), cwd)
         synchronized(lock) {
             check(!closed) { "DshBackgroundJobs is closed" }
             jobs[job.id] = job
             order.add(job.id)
         }
+        persist(job)
         val thread = Thread({ runJob(job, command, cwd) }, "dsh-job-${job.id}")
         thread.isDaemon = true
         job.thread = thread
@@ -72,7 +98,9 @@ class DshBackgroundJobs(private val exec: (command: String, cwd: String?) -> Dev
                     .put("label", job.label ?: JSONObject.NULL)
                     .put("status", job.status)
                     .put("startedAt", job.startedAt)
-                    .apply { job.finishedAt?.let { put("finishedAt", it) } })
+                    .apply { job.finishedAt?.let { put("finishedAt", it) } }
+                    .apply { job.exitCode?.let { put("exitCode", it) } }
+                    .apply { job.backend?.let { put("backend", it) } })
             }
         }
         return arr
@@ -106,6 +134,7 @@ class DshBackgroundJobs(private val exec: (command: String, cwd: String?) -> Dev
             job.status = "killed"
             job.finishedAt = System.currentTimeMillis()
         }
+        persist(job)
         job.process?.let { process ->
             try {
                 process.destroyForcibly()
@@ -143,6 +172,8 @@ class DshBackgroundJobs(private val exec: (command: String, cwd: String?) -> Dev
             appendOutput(job, result.stdout)
             appendOutput(job, result.stderr)
             synchronized(lock) {
+                job.exitCode = result.exitCode
+                job.backend = result.backend
                 if (job.status == "running") {
                     job.status = if (result.exitCode == 0) "completed" else "failed"
                     job.finishedAt = System.currentTimeMillis()
@@ -158,6 +189,7 @@ class DshBackgroundJobs(private val exec: (command: String, cwd: String?) -> Dev
             }
         } finally {
             activeSlot.remove()
+            persist(job)
         }
     }
 
@@ -174,6 +206,87 @@ class DshBackgroundJobs(private val exec: (command: String, cwd: String?) -> Dev
     private class Slot {
         @Volatile
         var process: Process? = null
+    }
+
+    // ---- 落盘（D10） ----
+
+    private fun persistDir(): File? {
+        val dir = persistDir ?: return null
+        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return null
+        return dir
+    }
+
+    /** 任务状态文件：`<persistDir>/job-<id>.json`。 */
+    private fun persistFile(job: Job): File? {
+        val dir = persistDir() ?: return null
+        return File(dir, "${job.id}.json")
+    }
+
+    private fun persist(job: Job) {
+        val file = persistFile(job) ?: return
+        val doc = JSONObject()
+            .put("id", job.id)
+            .put("command", job.command)
+            .put("label", job.label ?: JSONObject.NULL)
+            .put("status", job.status)
+            .put("startedAt", job.startedAt)
+            .put("output", synchronized(lock) { job.output.toString() })
+        synchronized(lock) {
+            job.finishedAt?.let { doc.put("finishedAt", it) }
+            job.exitCode?.let { doc.put("exitCode", it) }
+            job.backend?.let { doc.put("backend", it) }
+        }
+        // 原子写：先写临时文件再 rename，避免进程被杀时留下半截 JSON。
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        runCatching {
+            tmp.writeText(doc.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(doc.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    /**
+     * 读回上一次会话的任务。仍在 running 的任务标记为 interrupted：
+     * 宿主进程已经不在，那个任务的执行体也不存在了，继续报 running 是撒谎。
+     */
+    private fun restorePersisted() {
+        val dir = persistDir() ?: return
+        val files = dir.listFiles { f: File -> f.isFile && f.name.startsWith("job-") && f.name.endsWith(".json") }
+            ?: return
+        val restored = files.mapNotNull { file ->
+            runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+        }.filter { it.optString("id").isNotEmpty() }
+        if (restored.isEmpty()) return
+        synchronized(lock) {
+            restored.sortedBy { it.optLong("startedAt", 0L) }.forEach { doc ->
+                val id = doc.optString("id")
+                if (jobs.containsKey(id)) return@forEach
+                val job = Job(
+                    id = id,
+                    command = doc.optString("command", ""),
+                    label = doc.optString("label", "").ifBlank { null },
+                    startedAt = doc.optLong("startedAt", 0L),
+                )
+                val status = doc.optString("status", "interrupted")
+                job.status = if (status == "running") "interrupted" else status
+                doc.optLong("finishedAt", 0L).takeIf { it > 0L }?.let { job.finishedAt = it }
+                doc.optInt("exitCode", Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE }?.let { job.exitCode = it }
+                doc.optString("backend", "").ifBlank { null }?.let { job.backend = it }
+                val output = doc.optString("output", "")
+                if (output.isNotEmpty()) {
+                    job.output.append(output)
+                    if (job.output.length > MAX_OUTPUT_CHARS) {
+                        job.output.delete(0, job.output.length - MAX_OUTPUT_CHARS)
+                    }
+                }
+                jobs[job.id] = job
+                order.add(job.id)
+                // id 形如 job-<n>：恢复后序号必须继续往后排，避免重启后 id 撞车。
+                job.id.removePrefix("job-").toLongOrNull()?.let { seq.updateAndGet { cur -> maxOf(cur, it + 1) } }
+            }
+        }
     }
 
     companion object {

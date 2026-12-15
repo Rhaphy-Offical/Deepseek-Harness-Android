@@ -104,6 +104,10 @@ DSHA can **compile APKs on the device itself** — no PC, no remote builder. The
 
 中文：DSHA 可**在设备本机编译 APK**——无需 PC 或远程构建机。AI 把 Java 源码写进工作区，通过 `bash` 工具执行 `sh /data/local/tmp/apkbuild/build.sh <源码目录> <输出.apk> <包名> <Activity> [标签]` 编译出已签名的可运行 APK（工具链由 App 经提权 shell 通道按需从 base.apk 解压部署）。这让 DSHA 成为自包含的移动开发环境，而不只是 DSH 运行时。安装是独立步骤，MIUI/HyperOS 上 `pm install` 可能需要用户在设备上确认。仅支持 Java 8（不支持 Kotlin、`R.*` 资源引用）。详见 `docs/APK_BUILD_TOOLCHAIN.md` 和 `docs/APK_BUILD_WIRING.md`。
 
+## Large runtime asset
+
+`app/src/main/assets/runtime.tar` (CPython/Node runtime for the app-UID fallback) is stored with **Git LFS**. Install [Git LFS](https://git-lfs.com/) and run `git lfs pull` after cloning; the Release APK already bundles this asset.
+
 ## Install
 
 ```bash

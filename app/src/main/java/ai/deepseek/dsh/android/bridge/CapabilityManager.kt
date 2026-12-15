@@ -240,15 +240,25 @@ object CapabilityManager {
     }
 
     /** 按权限项拉起对应的系统设置/授权入口。运行时权限由 MainActivity 负责弹窗。 */
-    fun requestPermission(context: Context, which: String): Boolean {
+    fun requestPermission(context: Context, which: String): Boolean =
+        requestPermissionDetailed(context, which).first
+
+    /**
+     * D15：与 [requestPermission] 同行为，但带回失败原因。
+     *
+     * 旧实现只 `startActivity` 就返回 true，从不确认设置页是否真的被拉起；
+     * 失败时上层只能拿到一个没有原因的 false，AI 无法判断是「没有前台 Activity」
+     * 还是「系统拒绝跳转」。这里把异常原文带出来，由调用层放进 error.message。
+     */
+    fun requestPermissionDetailed(context: Context, which: String): Pair<Boolean, String> {
         val intent = when (which) {
             "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             "deviceAdmin" -> return try {
                 requestDeviceAdmin(context)
-                true
+                true to ""
             } catch (e: Exception) {
                 Log.w("CapabilityManager", "requestDeviceAdmin failed: ${e.message}")
-                false
+                false to "拉起设备管理员授权页失败：${e.message ?: e.javaClass.simpleName}"
             }
             "storage" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -257,18 +267,25 @@ object CapabilityManager {
             "notifications" -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                 putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
             }
-            "overlay" -> return openOverlaySettings(context)
+            "overlay" -> return openOverlaySettings(context).let {
+                it to if (it) "" else "拉起悬浮窗权限设置页失败：系统未允许本应用跳转设置页"
+            }
             "installUnknown" -> Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
-            "wirelessAdb" -> return openWirelessDebuggingSettings(context)
-            "wirelessPairing" -> return openWirelessPairing(context)
+            "wirelessAdb" -> return openWirelessDebuggingSettings(context).let {
+                it to if (it) "" else "拉起无线调试设置页失败：系统未允许本应用跳转设置页"
+            }
+            "wirelessPairing" -> return openWirelessPairing(context).let {
+                it to if (it) "" else "拉起无线调试配对页失败：系统未允许本应用跳转设置页"
+            }
             "camera", "microphone", "runtime" -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
             else -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
         }
         return try {
             context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            true
+            true to ""
         } catch (e: Exception) {
-            false
+            Log.w("CapabilityManager", "requestPermission($which) failed: ${e.message}")
+            false to "拉起系统授权页失败（$which）：${e.message ?: e.javaClass.simpleName}"
         }
     }
 

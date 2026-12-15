@@ -31,6 +31,7 @@ class NotifyReplyReceiver : BroadcastReceiver() {
         val id = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
         if (key.isEmpty() && id < 0) {
             Log.w(TAG, "drop reply: missing notification key/id")
+            DshNotifier.reportPendingError("收到通知动作广播，但缺少 notification key/id，事件已丢弃")
             return
         }
 
