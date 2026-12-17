@@ -108,6 +108,21 @@ class DesktopBridge(
             resolve(id, if (value is JSONObject) value else JSONObject().put("value", value ?: JSONObject.NULL))
             return
         }
+        // 悬浮窗原生能力（状态/显示/切换/发送/通知/事件...）统一由 FloatWindowService 分发。
+        // 页面注入脚本的 rpc('floatwindow.*') 走 post → 这里；此前只处理 session 推送，
+        // 导致 pendingPrompt/promptAck 落到 unsupported，preview 窗内发送队列无人消费。
+        if (type.startsWith("floatwindow.") && type != "floatwindow.session") {
+            resolve(id, runCatching {
+                FloatWindowService.call(context, type.removePrefix("floatwindow."), payload)
+            }.getOrElse { e ->
+                JSONObject().put("ok", false).put(
+                    "error",
+                    JSONObject().put("code", "INTERNAL_ERROR")
+                        .put("message", e.message ?: e.javaClass.simpleName),
+                )
+            })
+            return
+        }
         when (type) {
             // 桌面契约要求 {languages:string[], preference:string|null}，
             // 旧版返回 {locale:string} 会让 locale fiber 抛 TypeError 直接挂掉启动。

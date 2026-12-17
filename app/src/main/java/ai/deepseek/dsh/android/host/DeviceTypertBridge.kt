@@ -203,15 +203,42 @@ class DeviceTypertBridge(private val context: Context) {
         val name = args.optString("name", "").ifBlank { "screen-${System.currentTimeMillis()}.png" }
         if (!name.matches(Regex("[A-Za-z0-9._-]{1,120}"))) fail("INVALID_ARGUMENT", "截图文件名非法：只接受字母数字点横线")
         val file = java.io.File(workspaceRoot(), name)
+        // 首选无障碍通道的 takeScreenshot：应用自身 uid 无权执行系统 screencap
+        // （实测 Status: -1），无障碍截图不需要任何额外权限。
+        val a11y = ai.deepseek.dsh.android.bridge.DshAccessibilityService.instance
+        if (a11y != null) {
+            val shot = a11y.captureScreenPng()
+            if (shot.ok && shot.png != null) {
+                try {
+                    file.writeBytes(shot.png)
+                    return JSONObject()
+                        .put("ok", true)
+                        .put("path", "/dsh/workspace/$name")
+                        .put("absolutePath", file.absolutePath)
+                        .put("bytes", file.length())
+                        .put("source", "accessibility")
+                } catch (e: Exception) {
+                    android.util.Log.w("DshTypert", "a11y capture write failed: " + e.message)
+                }
+            } else {
+                android.util.Log.w("DshTypert", "a11y capture unavailable: " + shot.message)
+            }
+        }
+        // 退路：提权 shell 下的 screencap（需要 uid 2000 通道）。
         val result = shell.exec("screencap -p ${shellQuote(file.absolutePath)}", null, 15_000)
         if (result.exitCode != 0 || !file.isFile) {
-            fail("SCREENCAP_FAILED", "截图失败：exitCode=${result.exitCode}，stderr=${result.stderr.take(160)}")
+            fail(
+                "SCREENCAP_FAILED",
+                "截图失败：exitCode=${result.exitCode}，stderr=${result.stderr.take(160)}" +
+                    "（应用 uid 无权执行 screencap；请开启无障碍服务或提权 shell 通道）",
+            )
         }
         return JSONObject()
             .put("ok", true)
             .put("path", "/dsh/workspace/$name")
             .put("absolutePath", file.absolutePath)
             .put("bytes", file.length())
+            .put("source", "shell")
     }
 
     // ---- 图片与归档：Worker 的 sharp/未zip 能力在设备侧的真实实现 ----
@@ -945,6 +972,9 @@ class DeviceTypertBridge(private val context: Context) {
         val workspace = DirectoryPicker.selectedPath().orEmpty()
         val identity = runCatching { shell.identityStatus() }.getOrDefault(JSONObject())
         val backend = identity.optString("shellBackend", "app-uid")
+        val attachmentsMirror = runCatching {
+            appContext.getExternalFilesDir(null)?.let { File(it, ".dsh-attachments").absolutePath } ?: ""
+        }.getOrDefault("")
         return JSONObject()
             .put("version", "0.0.1")
             .put("cwd", workspace.ifBlank { shell.appHome() })
@@ -961,7 +991,9 @@ class DeviceTypertBridge(private val context: Context) {
             .put("lastExecBackend", identity.optString("lastExecBackend", backend))
             .put("lastExecAtMs", identity.optLong("lastExecAtMs", identity.optLong("measuredAtMs", 0L)))
             .put("workspaceDevicePath", workspace.ifBlank { JSONObject.NULL })
-            .put("pathMapping", "/dsh/<workspace-alias> -> $workspace；/dsh/home|tmp|config|node_modules 为镜像 VFS，设备不可见")
+            .put("attachmentsDevicePath", attachmentsMirror)
+            .put("pathMapping", "/dsh/<workspace-alias> -> $workspace；/dsh/home/attachments -> $attachmentsMirror；" +
+                "/dsh/home|tmp|config|node_modules 其余路径为镜像 VFS，设备不可见")
             .put("deviceShell", true)
             .put("workspace", workspace)
     }
@@ -1238,8 +1270,8 @@ class DeviceTypertBridge(private val context: Context) {
         private val WINDOWS_DRIVE = Regex("^[A-Za-z]:[\\\\/].*")
         private val ENV_NAME = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
         private val VCS_DIRS = setOf(".git", ".svn", ".hg", ".bzr", ".jj", ".sl", ".dsh-vcs")
-        private const val DEFAULT_TIMEOUT_MS = 30_000
-        private const val MAX_TIMEOUT_MS = 120_000
+        private const val DEFAULT_TIMEOUT_MS = 120_000
+        private const val MAX_TIMEOUT_MS = 600_000
         private const val MAX_ENTRIES = 2_000
         private const val MAX_READ_BYTES = 8 * 1024 * 1024
         private const val MAX_WRITE_BYTES = 8 * 1024 * 1024

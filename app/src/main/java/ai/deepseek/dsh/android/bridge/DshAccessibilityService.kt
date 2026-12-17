@@ -6,6 +6,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -14,13 +15,16 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import android.view.Display
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import ai.deepseek.dsh.android.host.AccessibilityState
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -468,6 +472,74 @@ class DshAccessibilityService : AccessibilityService() {
             // performGlobalAction 的 true 只表示已派发，无法确认页面确实切换；不标 verified。
             success("已派发全局动作 $name（未复核界面变化）", text = name)
         }
+    }
+
+    /** 无障碍截图的结果：PNG 字节 + 可执行的原因说明。 */
+    data class CaptureResult(val ok: Boolean, val png: ByteArray?, val message: String)
+
+    /** 截图回调专用线程。 */
+    private val captureExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dsh-a11y-capture").apply { isDaemon = true }
+    }
+
+    /**
+     * 用无障碍服务自带的 takeScreenshot 截取当前屏幕，返回 PNG 字节。
+     *
+     * 为什么必须走这条路：应用自身的 uid 没有权限执行系统 screencap
+     * （实测报 Failed to take screenshot. Status: -1），只有 shell/root 身份才能截屏。
+     * 无障碍通道的 takeScreenshot 是系统为无障碍服务开放的正规截屏能力，
+     * 不需要 MediaProjection 授权，也不需要 root。
+     *
+     * 失败时如实返回原因，不伪造图片。
+     */
+    fun captureScreenPng(timeoutMs: Long = 8_000L): CaptureResult {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return CaptureResult(false, null, "系统版本低于 Android 11，无障碍截图不可用")
+        }
+        val latch = CountDownLatch(1)
+        val png = AtomicReference<ByteArray?>(null)
+        val error = AtomicReference<String?>(null)
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                captureExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        try {
+                            val buffer = screenshot.hardwareBuffer
+                            val wrapped = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                ?: throw IllegalStateException("wrapHardwareBuffer 返回空位图")
+                            val copy = wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                ?: throw IllegalStateException("复制截图位图失败")
+                            val out = ByteArrayOutputStream()
+                            copy.compress(Bitmap.CompressFormat.PNG, 100, out)
+                            png.set(out.toByteArray())
+                        } catch (e: Exception) {
+                            error.set("解析截图缓冲区失败：" + e.javaClass.simpleName + ": " + e.message)
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        error.set("takeScreenshot 被系统拒绝：errorCode=" + errorCode)
+                        latch.countDown()
+                    }
+                },
+            )
+        } catch (e: Exception) {
+            return CaptureResult(false, null, "调用 takeScreenshot 失败：" + (e.message ?: e.javaClass.simpleName))
+        }
+        val done = try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!done) return CaptureResult(false, null, "takeScreenshot 在 " + timeoutMs + "ms 内没有回调")
+        val bytes = png.get()
+        if (bytes != null) return CaptureResult(true, bytes, "已通过无障碍通道截屏")
+        return CaptureResult(false, null, error.get() ?: "takeScreenshot 未返回图像")
     }
 
     /** 便于在 RPC 里输出诊断信息，不暴露任何隐私内容。 */
@@ -1447,7 +1519,7 @@ class DshAccessibilityService : AccessibilityService() {
          */
         fun diagnosticsJsonStatic(): JSONObject {
             val ctx = appContext
-            val p = ctx?.getSharedPreferences(DIAG_PREFS, Context.MODE_PRIVATE)
+            val p = try { ctx?.getSharedPreferences(DIAG_PREFS, Context.MODE_PRIVATE) } catch (_: Exception) { null }
             fun str(key: String, def: String = "none"): String = p?.getString(key, def) ?: def
             fun lng(key: String): Long = p?.getLong(key, 0L) ?: 0L
             fun cnt(key: String): Int = p?.getInt(key, 0) ?: 0

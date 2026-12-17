@@ -68,38 +68,65 @@ class MainActivity : AppCompatActivity() {
 
     private val fileChooser = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val urisArray = uris.toTypedArray()
-        // 页面侧的宿主路径桥按文件名回查真实路径；这里先把这次选择登记进去。
-        publishPickedPaths(urisArray)
-        filePathCallback?.onReceiveValue(urisArray)
-        filePathCallback = null
+        // 页面侧的宿主路径桥按文件名回查真实路径；必须等登记表达式执行完再把文件交给页面，
+        // 否则页面读到空路径会把工作区内的文件降级成纯附件上传，AI 只拿到字节拿不到真实目录。
+        deliverChooserAfterPaths(urisArray)
+    }
+
+    /**
+     * 先把本次选择的真实路径登记进页面（__DSH_PICKED_PATHS__），登记完成（或 300ms 兜底超时）
+     * 后才调用 filePathCallback。onReceiveValue 保证只被调用一次。
+     */
+    private fun deliverChooserAfterPaths(uris: Array<Uri>) {
+        val callback = filePathCallback ?: return
+        var delivered = false
+        val deliver = {
+            if (!delivered) {
+                delivered = true
+                filePathCallback = null
+                callback.onReceiveValue(uris)
+            }
+        }
+        publishPickedPaths(uris) { deliver() }
+        binding.webView.postDelayed({ deliver() }, 300)
     }
 
     /**
      * 把系统文件选择器返回的 Uri 换算成可用的文件路径，交给页面的宿主路径桥。
      *
-     * 只登记「工具真的能读到」的路径：必须是当前 SAF 工作区之下的普通文件。
+     * 只登记「工具真的能读到」的路径：必须是任一已授权工作区之下的普通文件
+     * （与工具侧的多根包含检查同口径，只认当前工作区会让其它工作区里的文件查不到路径）。
      * 工作区之外的文件不登记（页面按空路径处理，走上传通道），这样既不会伪造一个
      * 读不出来的路径，也不会让工具侧收到必然被 PATH_OUTSIDE_WORKSPACE 拒绝的绝对路径。
+     * 完成后必须回调 onDone（登记为空时直接回调），供交付时序使用。
      */
-    private fun publishPickedPaths(uris: Array<Uri>) {
-        val root = ai.deepseek.dsh.android.host.DirectoryPicker.selectedPath()
-            ?.takeIf { it.isNotBlank() && !it.startsWith("content://") }
-            ?.let { runCatching { java.io.File(it).canonicalPath }.getOrNull() }
+    private fun publishPickedPaths(uris: Array<Uri>, onDone: () -> Unit) {
+        val roots = ai.deepseek.dsh.android.host.DirectoryPicker.authorizedPaths()
+            .mapNotNull { path ->
+                path.takeIf { it.isNotBlank() && !it.startsWith("content://") }
+                    ?.let { runCatching { java.io.File(it).canonicalPath }.getOrNull() }
+            }
         val map = JSONObject()
         for (uri in uris) {
             val name = queryDisplayName(uri) ?: continue
             val path = resolvePickedFilePath(uri) ?: continue
             val canonical = runCatching { java.io.File(path).canonicalPath }.getOrNull() ?: continue
-            val inside = root != null &&
-                (canonical == root || canonical.startsWith(root + java.io.File.separator))
+            val inside = roots.any { root ->
+                canonical == root || canonical.startsWith(root + java.io.File.separator)
+            }
             if (!inside) continue
             if (!runCatching { java.io.File(canonical).isFile }.getOrDefault(false)) continue
             map.put(name, canonical)
         }
-        if (map.length() == 0) return
+        if (map.length() == 0) {
+            onDone()
+            return
+        }
         val expression = "(function(){window.__DSH_PICKED_PATHS__=Object.assign({},window.__DSH_PICKED_PATHS__||{}," +
             map.toString() + ");})()"
-        runCatching { binding.webView.evaluateJavascript(expression, null) }
+        runCatching {
+            binding.webView.evaluateJavascript(expression) { onDone() }
+        }.onFailure { onDone() }
     }
 
     /** 通过 DocumentsProvider 读出被选文件的显示名；失败返回 null。 */
@@ -610,10 +637,44 @@ class MainActivity : AppCompatActivity() {
                 var inFlight = false;
                 // 流式跟踪：DOM 快循环自己的签名、尾部最近变化时间与循环句柄。
                 var lastDomSignature = '';
+                var lastDomRunning = false;
                 var lastTailChangeAt = 0;
+                var lastDomChangeAt = 0;
                 var fastTimer = null;
                 var MAX_MESSAGES = 40;
                 var MAX_CHARS = 1200;
+                // ---- MessageChannel 调度器（后台不被节流）----
+                // WebView 一切后台就节流/暂停 setTimeout/setInterval，旧实现的全量轮询、
+                // DOM 快循环、发送重试、确认时序全部停摆。这里用 MessageChannel 端口消息
+                // 驱动任务（端口消息不受定时器节流）：delay=0 立即执行；delay>0 用 setTimeout
+                // 做粗等待，但任何事件帧/原生唤醒都会 kick() 提前推进到期任务，后台也不停。
+                var __tasks = [];
+                var __mc = new MessageChannel();
+                function __runDue() {
+                  var now = Date.now();
+                  var keep = [];
+                  for (var i = 0; i < __tasks.length; i++) {
+                    var t = __tasks[i];
+                    if (t.cancelled) continue;
+                    if (t.at <= now) { try { t.fn(); } catch (e) {} }
+                    else keep.push(t);
+                  }
+                  __tasks = keep;
+                }
+                __mc.port1.onmessage = __runDue;
+                function kick() { try { __mc.port2.postMessage(0); } catch (e) {} }
+                function sched(fn, delay) {
+                  var t = { at: Date.now() + (delay || 0), fn: fn, cancelled: false };
+                  __tasks.push(t);
+                  if (!delay) kick(); else setTimeout(kick, delay);
+                  return function () { t.cancelled = true; };
+                }
+                function every(fn, interval) {
+                  var stopped = false;
+                  function loop() { if (stopped) return; try { fn(); } catch (e) {} sched(loop, interval); }
+                  sched(loop, interval);
+                  return function () { stopped = true; };
+                }
                 function rpc(method, payload) {
                   // floatwindow.* 是原生悬浮窗功能：直连 DesktopBridge。
                   // Worker 的 /api/ 没有注册这些方法（实测 404 not found），
@@ -630,29 +691,99 @@ class MainActivity : AppCompatActivity() {
                 }
                 function wrapTransport() {
                   var t = window.__DSH_TRANSPORT__;
-                  if (!t || typeof t.fetch !== 'function' || t.__dshFloatWrapped) return;
-                  t.__dshFloatWrapped = true;
-                  var orig = t.fetch;
-                  t.fetch = function (input, init) {
-                    try {
-                      var u = typeof input === 'string' ? input : (input && input.url) || '';
-                      var body = init && init.body;
-                      if (/\/api\/(session\.create|session\.history|session\.prompt)/.test(u) && typeof body === 'string') {
-                        var p = JSON.parse(body);
-                        var sid = (p.payload && (p.payload.sessionId || (p.payload.args && p.payload.args.sessionId))) || null;
-                        if (sid) activeSid = sid;
-                        if (/\/session\.create/.test(u)) {
-                          var req = orig.apply(this, arguments);
-                          return Promise.resolve(req).then(function (r) {
-                            try { r.clone().json().then(function (j) { var v = j && j.result && j.result.value; if (v && v.sessionId) activeSid = v.sessionId; }).catch(function () {}); } catch (e) {}
-                            return r;
-                          });
+                  if (!t || t.__dshFloatWrapped) return;
+                  if (typeof t.fetch === 'function') {
+                    var orig = t.fetch;
+                    t.fetch = function (input, init) {
+                      try {
+                        var u = typeof input === 'string' ? input : (input && (input.url || input.href)) || '';
+                        var body = init && init.body;
+                        if (/\/api\/(session\.create|session\.history|session\.prompt)/.test(u) && typeof body === 'string') {
+                          var p = JSON.parse(body);
+                          var sid = (p.payload && (p.payload.sessionId || (p.payload.args && p.payload.args.sessionId))) || null;
+                          if (sid) activeSid = sid;
+                          if (/\/session\.create/.test(u)) {
+                            var req = orig.apply(this, arguments);
+                            return Promise.resolve(req).then(function (r) {
+                              try { r.clone().json().then(function (j) { var v = j && j.result && j.result.value; if (v && v.sessionId) activeSid = v.sessionId; }).catch(function () {}); } catch (e) {}
+                              return r;
+                            });
+                          }
                         }
-                      }
-                    } catch (e) {}
-                    return orig.apply(this, arguments);
-                  };
+                      } catch (e) {}
+                      return orig.apply(this, arguments);
+                    };
+                  }
+                  // 事件流驱动：包住 openStream，会话事件帧一到就立刻推一帧 DOM 快照。
+                  // 帧经 Worker postMessage 到达（不受后台定时器节流），这是后台实时流式的源头。
+                  if (typeof t.openStream === 'function') {
+                    var origOpen = t.openStream;
+                    t.openStream = function (endpoint, payload, signal, uplink) {
+                      var gen = origOpen.call(this, endpoint, payload, signal, uplink);
+                      if (!/events/.test(String(endpoint || ''))) return gen;
+                      return (async function* () {
+                        for await (var frame of gen) {
+                          try { onEventFrame(frame); } catch (e) {}
+                          yield frame;
+                        }
+                      })();
+                    };
+                  }
+                  t.__dshFloatWrapped = true;
                 }
+                // 事件帧 → 合并推送：让 React 先渲染（其调度器同样走 MessageChannel），
+                // 下一拍再读 DOM 推给原生；连续帧只推一次，避免桥过载。
+                var framePushPending = false;
+                function onEventFrame(frame) {
+                  kick();
+                  if (framePushPending) return;
+                  framePushPending = true;
+                  sched(function () {
+                    framePushPending = false;
+                    try { pushDomOnly(); } catch (e) {}
+                  }, 50);
+                }
+                // ---- 上游逐字流式：接收 Worker 经 BroadcastChannel 广播的 LLM 增量 ----
+                // Worker 把 /chat/completions 的 text_delta/thinking_delta 旁路广播过来，
+                // 这里累积成「live 覆盖层」叠在 DOM 消息上推给悬浮窗，逐字可见；
+                // 待 DOM 提交完整消息（长度追上）后自动撤销覆盖层，回到 DOM 权威。
+                var liveText = '', liveThink = '', liveActive = false, liveDoneAt = 0;
+                var livePushPending = false;
+                function applyLiveOverlay(messages) {
+                  if (!liveActive || (!liveText && !liveThink)) return;
+                  var last = messages.length ? messages[messages.length - 1] : null;
+                  if (!last || last.role !== 'assistant') {
+                    messages.push({ role: 'assistant', text: liveText, thinking: liveThink || undefined });
+                  } else {
+                    if (liveText.length >= (last.text || '').length) last.text = liveText;
+                    if (liveThink && liveThink.length >= (last.thinking || '').length) last.thinking = liveThink;
+                  }
+                }
+                function clearLiveIfCaughtUp(messages) {
+                  if (!liveActive || !liveDoneAt) return;
+                  var last = messages.length ? messages[messages.length - 1] : null;
+                  var domText = last && last.role === 'assistant' ? (last.text || '') : '';
+                  if (domText.length >= liveText.length) {
+                    liveActive = false; liveText = ''; liveThink = ''; liveDoneAt = 0;
+                  }
+                }
+                function scheduleLivePush() {
+                  if (livePushPending) return;
+                  livePushPending = true;
+                  sched(function () { livePushPending = false; try { pushDomOnly(); } catch (e) {} }, 60);
+                }
+                try {
+                  var liveBc = new BroadcastChannel('dsh-live-delta');
+                  liveBc.onmessage = function (ev) {
+                    var m = ev.data || {};
+                    if (m.t === 'start') { liveText = ''; liveThink = ''; liveActive = true; liveDoneAt = 0; }
+                    else if (m.t === 'text') { if (liveDoneAt) { liveText = ''; liveThink = ''; liveDoneAt = 0; } liveText += m.d; liveActive = true; }
+                    else if (m.t === 'think') { if (liveDoneAt) { liveText = ''; liveThink = ''; liveDoneAt = 0; } liveThink += m.d; liveActive = true; }
+                    else if (m.t === 'done') { liveDoneAt = Date.now(); }
+                    kick();
+                    scheduleLivePush();
+                  };
+                } catch (e) {}
                 // 读取页面真实 DSH 设计 token（不是系统色）：直接取主对话气泡/按钮的
                 // computed style，悬浮窗与 App 主界面保持同一套颜色与圆角。
                 function hexColor(v) {
@@ -660,26 +791,54 @@ class MainActivity : AppCompatActivity() {
                   if (!m) return null;
                   var p = m[1].split(/[,\s\/]+/).filter(function (x) { return x !== ''; }).map(Number);
                   if (p.length < 3) return null;
-                  function h(x) { return ('0' + Math.max(0, Math.min(255, Math.round(x))).toString(16)).slice(-2); }
-                  var a = p.length > 3 ? Math.round(p[3] * 255) : 255;
-                  return a === 255 ? '#' + h(p[0]) + h(p[1]) + h(p[2])
-                    : '#' + h(a) + h(p[0]) + h(p[1]) + h(p[2]);
+                  function c(x) { return Math.max(0, Math.min(255, Math.round(x))); }
+                  var r = c(p[0]), g = c(p[1]), b = c(p[2]);
+                  var a = p.length > 3 ? Math.max(0, Math.min(1, p[3])) : 1;
+                  if (a === 0) return null;
+                  if (a === 1) {
+                    function h(x) { return ('0' + x.toString(16)).slice(-2); }
+                    return '#' + h(r) + h(g) + h(b);
+                  }
+                  return 'rgba(' + r + ',' + g + ',' + b + ',' + a.toFixed(3) + ')';
+                }
+                function colorLuminance(hex) {
+                  var m = String(hex || '').match(/^#([0-9a-f]{6})$/i);
+                  if (!m) return 1;
+                  var n = parseInt(m[1], 16);
+                  var r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+                  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
                 }
                 function readStyleTokens() {
-                  var body = getComputedStyle(document.body);
+                  var bodyEl = document.body;
+                  var body = getComputedStyle(bodyEl);
+                  var bg = hexColor(body.backgroundColor);
+                  var bodyText = hexColor(body.color) || '#0F1115';
+                  var isDark = bodyEl.hasAttribute('data-ds-dark-theme') ||
+                    document.documentElement.hasAttribute('data-ds-dark-theme');
+                  if (!bg) {
+                    var main = document.querySelector('main') ||
+                      document.querySelector('[class*="conversation"]') ||
+                      document.querySelector('[class*="chat"]');
+                    if (main) bg = hexColor(getComputedStyle(main).backgroundColor);
+                  }
+                  if (bg && colorLuminance(bg) < 0.42) isDark = true;
+                  if (!isDark && colorLuminance(bodyText) > 0.72) isDark = true;
+                  var panel = bg || (isDark ? '#1B1B1C' : '#FFFFFF');
                   var u = document.querySelector('[data-chat-flow-kind="user"] div[class*="bubble"]');
                   var uc = u ? getComputedStyle(u) : null;
                   var send = Array.from(document.querySelectorAll('button'))
                     .find(function (x) { return (x.getAttribute('aria-label') || '').includes('发送消息'); });
                   var sc = send ? getComputedStyle(send) : null;
+                  var radius = parseInt((uc && uc.borderRadius) || '20', 10) || 20;
                   return {
-                    primary: hexColor(body.color) || '#0F1115',
-                    panel: hexColor(body.backgroundColor) || '#FFFFFF',
-                    userBubble: hexColor(uc && uc.backgroundColor) || '#EDF3FE',
-                    userText: hexColor(uc && uc.color) || '#0F1115',
-                    sendBg: hexColor(sc && sc.backgroundColor) || '#4176E6',
+                    dark: isDark,
+                    primary: isDark ? (hexColor(body.color) || '#EBEEF2') : (hexColor(body.color) || '#0F1115'),
+                    panel: panel,
+                    userBubble: hexColor(uc && uc.backgroundColor) || (isDark ? '#2A2D34' : '#EDF3FE'),
+                    userText: hexColor(uc && uc.color) || (isDark ? '#EBEEF2' : '#0F1115'),
+                    sendBg: hexColor(sc && sc.backgroundColor) || (isDark ? '#5686FE' : '#4176E6'),
                     sendText: hexColor(sc && sc.color) || '#FFFFFF',
-                    radius: parseInt((uc && uc.borderRadius) || '20', 10) || 20,
+                    radius: radius,
                   };
                 }
                 // 会话块：text/output_text 是正文；reasoning/thinking 是思维链，单独折到 thinking 字段。
@@ -792,6 +951,79 @@ class MainActivity : AppCompatActivity() {
                   }
                   return out.slice(-MAX_MESSAGES);
                 }
+                // 待用户确认的卡片（审批 / 选择框）：
+                // - 审批卡：data-approval-key（dsh-client-ui-conversation ApprovalPanel）
+                // - 选择卡：data-question-key（dsh-client-ui-user-questions）
+                // 卡片里的真实按钮被原样读出（标题即用户看到的选项），
+                // 悬浮窗按下标回传时点的就是同一个按钮，不会出现「选项对不上」。
+                function readPendingPrompts() {
+                  var out = [];
+                  // 审批卡：动作按钮在 [data-approval-scroll] 详情区之外。
+                  var approvalNodes = document.querySelectorAll('[data-approval-key]');
+                  for (var i = 0; i < approvalNodes.length; i++) {
+                    var card = approvalNodes[i];
+                    var key = card.getAttribute('data-approval-key') || '';
+                    if (!key) continue;
+                    var detail = card.querySelector('[data-approval-scroll]');
+                    var body = detail ? (detail.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400) : '';
+                    var buttons = Array.prototype.slice.call(card.querySelectorAll('button'))
+                      .filter(function (x) { return !detail || !detail.contains(x); });
+                    var options = [];
+                    for (var b = 0; b < buttons.length; b++) {
+                      var label = (buttons[b].textContent || '').trim() ||
+                        (buttons[b].getAttribute('aria-label') || '').trim();
+                      if (!label) continue;
+                      options.push({ label: label });
+                    }
+                    if (!options.length) continue;
+                    out.push({
+                      id: 'approval:' + key,
+                      kind: 'approval',
+                      title: '需要确认',
+                      body: body,
+                      options: options,
+                      multiSelect: false,
+                      allowText: false
+                    });
+                  }
+                  // 选择卡（ask_user_question）：
+                  // 选项容器 role=group 表示多选，radiogroup 表示单选；卡片里始终有自由文本输入框。
+                  var questionNodes = document.querySelectorAll('[data-question-key]');
+                  for (var q = 0; q < questionNodes.length; q++) {
+                    var qcard = questionNodes[q];
+                    var qkey = qcard.getAttribute('data-question-key') || '';
+                    if (!qkey) continue;
+                    var optsBox = qcard.querySelector('[role="group"], [role="radiogroup"]');
+                    var multi = !!(optsBox && optsBox.getAttribute('role') === 'group');
+                    var qbuttons = optsBox ? Array.prototype.slice.call(optsBox.querySelectorAll('button')) : [];
+                    var qoptions = [];
+                    for (var b2 = 0; b2 < qbuttons.length; b2++) {
+                      var lbl = (qbuttons[b2].textContent || '').trim();
+                      if (!lbl) continue;
+                      qoptions.push({ label: lbl });
+                    }
+                    if (!qoptions.length) continue;
+                    var titleEl = qcard.querySelector('[class*="title"]');
+                    var qtitle = titleEl ? (titleEl.textContent || '').trim() : '';
+                    if (!qtitle) {
+                      var clone = qcard.cloneNode(true);
+                      var cb = Array.prototype.slice.call(clone.querySelectorAll('button'));
+                      for (var c = 0; c < cb.length; c++) cb[c].remove();
+                      qtitle = (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+                    }
+                    var allowText = !!qcard.querySelector('textarea, input[type="text"], [contenteditable="true"]');
+                    out.push({
+                      id: 'question:' + qkey,
+                      kind: 'question',
+                      title: qtitle || '请选择',
+                      body: '',
+                      options: qoptions,
+                      multiSelect: multi,
+                      allowText: allowText
+                    });
+                  }
+                  return out;
+                }
                 // 必须投递到 DSHA 前台当前会话：直接用页面自己的输入框与发送按钮，
                 // 不调用 session.create / session.prompt（后者会写进另一个会话）。
                 // 编辑器是受控富文本框架（Lexical/Slate 类），不读 DOM textContent——
@@ -813,10 +1045,11 @@ class MainActivity : AppCompatActivity() {
                     sel.addRange(range);
                     document.execCommand('insertText', false, text);
                   } catch (e) {}
-                  // 编辑器更新内部 state 后发送按钮才可用；轮询等待而不是盲等固定
-                  // 毫秒数，按钮一直不可点说明内容未被编辑器接受，如实回执失败。
+                  // 编辑器更新内部 state 后发送按钮才可用；用调度器轮询等待而不是盲等固定
+                  // 毫秒数（后台 setInterval 会被节流停摆）。按钮一直不可点说明内容未被
+                  // 编辑器接受，如实回执失败。
                   var tries = 0;
-                  var timer = setInterval(function () {
+                  function attempt() {
                     tries++;
                     var b = null;
                     try {
@@ -824,14 +1057,15 @@ class MainActivity : AppCompatActivity() {
                         .find(function (x) { return (x.getAttribute('aria-label') || '').includes('发送消息'); });
                     } catch (e) {}
                     if (b && !b.disabled) {
-                      clearInterval(timer);
                       try { b.click(); } catch (e) {}
                       if (onDone) onDone(true);
-                    } else if (tries >= 15) {
-                      clearInterval(timer);
+                    } else if (tries >= 20) {
                       if (onDone) onDone(false);
+                    } else {
+                      sched(attempt, 150);
                     }
-                  }, 200);
+                  }
+                  sched(attempt, 120);
                 }
                 function submitPending(pending) {
                   domSend(pending.text, function (sent) {
@@ -841,28 +1075,48 @@ class MainActivity : AppCompatActivity() {
                 // 流式快循环：running 或尾部增长期间只读页面 DOM（零 RPC），~450ms
                 // 一拍推送增量快照；连续 5 拍无变化（约 2.2s）即停止并做一次全量
                 // 校准，空闲恢复 2s 全量节奏。
+                // 是否仍在生成：发送按钮在生成期间会变成「停止生成」；辅以 DOM 尾部近期增长。
+                // 不再像旧实现那样把 running 写死 true（回合结束后繁忙态会一直卡住）。
+                function isRunning() {
+                  try {
+                    var b = Array.from(document.querySelectorAll('button')).find(function (x) {
+                      var a = x.getAttribute('aria-label') || '';
+                      return a.indexOf('停止生成') >= 0 || a.indexOf('停止') >= 0;
+                    });
+                    if (b) return true;
+                  } catch (e) {}
+                  return false;
+                }
                 function pushDomOnly() {
+                  activeSid = currentUiSessionId() || activeSid;
                   if (!activeSid) return false;
                   var messages = readDomMessages(4000);
+                  clearLiveIfCaughtUp(messages);
+                  applyLiveOverlay(messages);
                   if (!messages.length) return false;
+                  var now = Date.now();
                   var tail = messages[messages.length - 1];
                   var sig = messages.length + '|' + tail.role + '|' +
                     tail.text.slice(-100) + '|' + (tail.thinking || '').slice(-100);
-                  if (sig === lastDomSignature) return false;
+                  var running = isRunning() || liveActive || (lastDomChangeAt > 0 && now - lastDomChangeAt < 1500);
+                  if (sig === lastDomSignature && running === lastDomRunning) return false;
+                  var changed = sig !== lastDomSignature;
                   lastDomSignature = sig;
+                  lastDomRunning = running;
+                  if (changed) lastDomChangeAt = now;
                   post('floatwindow.session', {
-                    sessionId: activeSid, title: lastTitle, running: true,
-                    messages: messages, ts: Date.now(),
+                    sessionId: activeSid, title: lastTitle, running: running,
+                    messages: messages, prompts: readPendingPrompts(), ts: now,
                   }).catch(function () {});
-                  return true;
+                  return changed;
                 }
                 function startFastLoop() {
                   if (fastTimer) return;
                   var idleBeats = 0;
-                  fastTimer = setInterval(function () {
+                  fastTimer = every(function () {
                     if (pushDomOnly()) idleBeats = 0; else idleBeats++;
                     if (idleBeats >= 5) {
-                      clearInterval(fastTimer);
+                      fastTimer();
                       fastTimer = null;
                       pushSnapshot();
                     }
@@ -874,7 +1128,8 @@ class MainActivity : AppCompatActivity() {
                   if (!activeSid) {
                     // 前台空白态：明确告知原生显示空态，不创建任何会话。
                     post('floatwindow.session', {
-                      sessionId: '', title: '', running: false, messages: [], ts: Date.now(),
+                      sessionId: '', title: '', running: false, messages: [],
+                      prompts: readPendingPrompts(), ts: Date.now(),
                     }).catch(function () {});
                     return;
                   }
@@ -899,8 +1154,10 @@ class MainActivity : AppCompatActivity() {
                     var running = !!(s && (s.running || s.phase === 'running'));
                     var hv = results[1] && results[1].result && results[1].result.value;
                     var events = (hv && hv.events) || [];
-                    var messages = foldMessages(events);
-                    if (!messages.length) messages = readDomMessages();
+                    // 页面 DOM 是思维链 + 正文的权威来源（Worker 历史事件可能不含 reasoning）。
+                    // 优先用 DOM 消息（含 reasoning/thinking），历史事件仅作 DOM 尚未渲染时的回退。
+                    var domMessages = readDomMessages();
+                    var messages = domMessages.length ? domMessages : foldMessages(events);
                     var tailSeq = events.length ? (events[events.length - 1].event || {}).seq || 0 : 0;
                     var tail = messages.length ? messages[messages.length - 1] : null;
                     // 签名取尾部后缀而非前缀：流式增长发生在末尾，前缀在超过
@@ -908,15 +1165,21 @@ class MainActivity : AppCompatActivity() {
                     var tailText = tail ? tail.text.slice(-60) : '';
                     var tailThinking = tail && tail.thinking ? tail.thinking.slice(-60) : '';
                     // 思维链流式增长也要触发推送，否则悬浮窗只在最终答案落库后刷新。
-                    var signature = activeSid + '|' + tailSeq + '|' + messages.length + '|' + tailText + '|' + tailThinking;
+                    var prompts = readPendingPrompts();
+                    var promptSig = prompts.map(function (p) { return p.id + ':' + p.body.length; }).join('~');
+                    var signature = activeSid + '|' + tailSeq + '|' + messages.length + '|' + tailText + '|' + tailThinking + '|' + promptSig;
                     var now = Date.now();
+                    // DOM 增量刚推过时，即使 session.list 的 running 标志滞后，也保持
+                    // running=true，避免全量快照每 2s 把流式状态短暂压回空闲导致「思考中」闪烁。
+                    var domStreaming = lastDomChangeAt > 0 && (now - lastDomChangeAt < 1500);
+                    running = running || domStreaming;
                     if (signature !== lastSignature) lastTailChangeAt = now;
                     if (signature !== lastSignature || now - lastPushAt > 6000) {
                       lastSignature = signature;
                       lastPushAt = now;
                       post('floatwindow.session', {
                         sessionId: activeSid, title: title, running: running,
-                        messages: messages, style: readStyleTokens(), ts: now,
+                        messages: messages, style: readStyleTokens(), prompts: prompts, ts: now,
                       }).catch(function () {});
                     }
                     // 流式中启动 DOM 快循环：running 标志不可靠时，尾部 8s 内
@@ -933,14 +1196,218 @@ class MainActivity : AppCompatActivity() {
                 window.__DSH_FLOAT_SESSION_TRACKER__ = true;
                 // 原生在后台主动调用此 pulse，规避 WebView 后台定时器节流。
                 window.__DSH_FLOAT_PULSE__ = function () {
+                  kick();
                   wrapTransport();
                   pushSnapshot();
                 };
+                // 原生在展开/繁忙时每 ~250ms 调一次：只读页面 DOM 的零 RPC 增量推送。
+                // 后台 WebView 的定时器会被系统节流，靠页面自己的快循环会停流，
+                // 所以由原生线程主动驱动，保证悬浮窗输出框跟着真实增量走。
+                // 同时顺带取一次待发消息：后台节流时页面 2s 的全量轮询可能很久才跑，
+                // 悬浮窗/通知回复排队的消息不能等它。
+                var streamPendingInFlight = false;
+                function consumePendingPrompt() {
+                  if (streamPendingInFlight) return;
+                  streamPendingInFlight = true;
+                  rpc('floatwindow.pendingPrompt', {}).then(function (raw) {
+                    streamPendingInFlight = false;
+                    var pending = (raw && raw.result && raw.result.value) ? raw.result.value : raw;
+                    if (pending && pending.pending && pending.text) submitPending(pending);
+                  }).catch(function () { streamPendingInFlight = false; });
+                }
+                window.__DSH_FLOAT_STREAM__ = function () {
+                  kick();
+                  try { wrapTransport(); } catch (e) {}
+                  try { consumePendingPrompt(); } catch (e) {}
+                  try { return pushDomOnly(); } catch (e) { return false; }
+                };
+                // 作答结果如实回传悬浮窗（成功才清空输入）。
+                function answerAck(id, ok) {
+                  try { rpc('floatwindow.answerAck', { id: id, ok: !!ok }).catch(function () {}); } catch (e) {}
+                }
+                // 卡片动作按钮列表：与 readPendingPrompts 的选项口径完全一致，
+                // 保证「选项下标」与「实际点击的按钮」不会错位。
+                function cardActionButtons(card, kind) {
+                  if (kind === 'question') {
+                    var box = card.querySelector('[role="group"], [role="radiogroup"]');
+                    return box ? Array.prototype.slice.call(box.querySelectorAll('button')) : [];
+                  }
+                  var detail = card.querySelector('[data-approval-scroll]');
+                  return Array.prototype.slice.call(card.querySelectorAll('button'))
+                    .filter(function (x) { return !detail || !detail.contains(x); });
+                }
+                function findCard(id) {
+                  var sep = String(id).indexOf(':');
+                  if (sep <= 0) return null;
+                  var kind = String(id).slice(0, sep);
+                  var key = String(id).slice(sep + 1);
+                  var attr = kind === 'question' ? 'data-question-key' : 'data-approval-key';
+                  var card = null;
+                  try { card = document.querySelector('[' + attr + '="' + CSS.escape(key) + '"]'); }
+                  catch (e) { card = document.querySelector('[' + attr + ']'); }
+                  return card ? { card: card, kind: kind } : null;
+                }
+                // 悬浮窗里点了确认框的某个选项 → 在页面里点同一个按钮。
+                // 真正作答必须发生在 DSH 主对话的卡片上，宿主不做任何伪造。
+                // 回答区提交：勾选选项 → 填自由文本 → 点提交。
+                window.__DSH_FLOAT_ANSWER__ = function (id, labelsRaw, text) {
+                  try {
+                    if (!id) return false;
+                    var labels = String(labelsRaw || '').split('\u0001').filter(function (x) { return !!x; });
+                    var found = findCard(id);
+                    if (!found) { answerAck(id, false); return false; }
+                    var card = found.card, kind = found.kind;
+
+                    if (kind === 'approval') {
+                      // 审批：点动作按钮本身就是回答，没有单独的提交按钮。
+                      var abtns = cardActionButtons(card, kind);
+                      for (var i = 0; i < abtns.length; i++) {
+                        var al = (abtns[i].textContent || '').trim();
+                        if (labels.indexOf(al) >= 0) {
+                          try { abtns[i].click(); answerAck(id, true); } catch (e2) { answerAck(id, false); }
+                          return true;
+                        }
+                      }
+                      answerAck(id, false);
+                      return false;
+                    }
+
+                    // 选择卡：先勾选项（React 状态异步更新，提交必须等一拍；用调度器，后台不停）。
+                    var optsBox = card.querySelector('[role="group"], [role="radiogroup"]');
+                    var btns = optsBox ? Array.prototype.slice.call(optsBox.querySelectorAll('button')) : [];
+                    for (var j = 0; j < btns.length; j++) {
+                      var lb = (btns[j].textContent || '').trim();
+                      if (labels.indexOf(lb) >= 0) { try { btns[j].click(); } catch (e3) {} }
+                    }
+                    sched(function () {
+                      if (text) {
+                        var field = card.querySelector('textarea, input[type="text"], [contenteditable="true"]');
+                        if (field) {
+                          try { field.focus(); } catch (e4) {}
+                          try {
+                            var sel = window.getSelection();
+                            var range = document.createRange();
+                            range.selectNodeContents(field);
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                            document.execCommand('insertText', false, text);
+                          } catch (e5) {}
+                        }
+                      }
+                      sched(function () {
+                        // 提交按钮：卡片里最后一个不在选项容器内的按钮。
+                        var all = Array.prototype.slice.call(card.querySelectorAll('button'));
+                        var submit = null;
+                        for (var k = all.length - 1; k >= 0; k--) {
+                          if (!optsBox || !optsBox.contains(all[k])) { submit = all[k]; break; }
+                        }
+                        var ok = false;
+                        if (submit && !submit.disabled) { try { submit.click(); ok = true; } catch (e6) {} }
+                        answerAck(id, ok);
+                      }, 220);
+                    }, 220);
+                    return true;
+                  } catch (e) { answerAck(id, false); return false; }
+                };
+                window.__DSH_FLOAT_RESPOND__ = function (id, index) {
+                  try {
+                    if (!id) return false;
+                    var found = findCard(id);
+                    if (!found) { answerAck(id, false); return false; }
+                    // 与选项列表同口径取按钮，杜绝下标错位点错按钮。
+                    var buttons = cardActionButtons(found.card, found.kind);
+                    var btn = buttons[index];
+                    if (!btn || btn.disabled) { answerAck(id, false); return false; }
+                    btn.click();
+                    answerAck(id, true);
+                    return true;
+                  } catch (e) { answerAck(id, false); return false; }
+                };
+                // ---- 插件 API v1：window.DSHFloatWindow ----
+                // DSH 插件（页面上下文）可通过该对象控制悬浮窗、发送消息、显示临时提示并订阅事件。
+                // 所有调用都走 floatwindow.* 桥 → DesktopBridge → FloatWindowService.call，
+                // 与 dshctl float 及 Worker RPC 共用同一套原生实现和权限边界。
+                window.DSHFloatWindow = (function () {
+                  var listeners = [];
+                  var since = 0;
+                  var pollTimer = null;
+                  var statusSynced = false;
+                  function unwrap(res) {
+                    if (res && res.result && res.result.value) return res.result.value;
+                    return res || { ok: false, error: { code: 'NO_RESPONSE', message: '宿主无响应' } };
+                  }
+                  function invoke(op, args) {
+                    return rpc('floatwindow.' + op, args || {}).then(unwrap).catch(function (e) {
+                      return { ok: false, error: { code: 'BRIDGE_ERROR', message: String((e && e.message) || e) } };
+                    });
+                  }
+                  function emit(evt) {
+                    var copy = listeners.slice();
+                    for (var i = 0; i < copy.length; i++) {
+                      try { copy[i](evt); } catch (e) {}
+                    }
+                  }
+                  function poll() {
+                    if (!listeners.length) return;
+                    invoke('events', { since: since }).then(function (r) {
+                      if (!r || !r.ok) return;
+                      if (typeof r.seq === 'number') since = Math.max(since, r.seq);
+                      var list = r.events || [];
+                      for (var i = 0; i < list.length; i++) emit(list[i]);
+                    });
+                  }
+                  function ensurePolling() {
+                    if (pollTimer || !listeners.length) return;
+                    pollTimer = setInterval(poll, 1200);
+                    if (!statusSynced) {
+                      statusSynced = true;
+                      invoke('status', {}).then(function (r) {
+                        if (r && r.ok && typeof r.revision === 'number') since = Math.max(since, r.revision);
+                      }).then(poll, poll);
+                    } else {
+                      poll();
+                    }
+                  }
+                  function off(fn) {
+                    var idx = listeners.indexOf(fn);
+                    if (idx >= 0) listeners.splice(idx, 1);
+                    if (!listeners.length && pollTimer) {
+                      clearInterval(pollTimer);
+                      pollTimer = null;
+                    }
+                  }
+                  function on(fn) {
+                    if (typeof fn !== 'function') return function () {};
+                    listeners.push(fn);
+                    ensurePolling();
+                    return function () { off(fn); };
+                  }
+                  return {
+                    version: 1,
+                    capabilities: function () { return invoke('capabilities'); },
+                    status: function () { return invoke('status'); },
+                    show: function () { return invoke('show'); },
+                    hide: function () { return invoke('hide'); },
+                    toggle: function () { return invoke('toggle'); },
+                    expand: function () { return invoke('expand'); },
+                    collapse: function () { return invoke('collapse'); },
+                    send: function (text) { return invoke('send', { text: String(text == null ? '' : text) }); },
+                    notify: function (text, ttlMs) {
+                      return invoke('notify', { text: String(text == null ? '' : text), ttlMs: ttlMs || 4000 });
+                    },
+                    clearNotice: function () { return invoke('clearNotice'); },
+                    events: function (fromSeq) { return invoke('events', { since: fromSeq || 0 }); },
+                    on: on,
+                    off: off,
+                    onEvent: on,
+                    offEvent: off
+                  };
+                })();
                 // transport 在 boot 完成后才就绪，持续探测直到包装成功；包装后推会话与消息。
                 // 探测保持 1s（启动阶段尽快包装），全量快照降为 2s 一次：每次 3 个 RPC，
                 // 稳态由 3 个/秒降到约 1.5 个/秒；原生 pulse 仍可随时立即刷新会话与待审批提示。
                 var floatPollTick = 0;
-                setInterval(function () {
+                every(function () {
                   wrapTransport();
                   if (++floatPollTick % 2 !== 0) return;
                   if (window.__DSH_TRANSPORT__ && window.__DSH_TRANSPORT__.__dshFloatWrapped) {
@@ -1056,10 +1523,28 @@ class MainActivity : AppCompatActivity() {
                 browser: { acquire: async()=>({ lease: 'android', partition: 'android' }), release: async()=>{}, onOpenRequested: ()=>()=>{} },
                 fileDrag: { prepare: async()=>undefined, cancel: ()=>{}, start: async()=>false, release: ()=>{} },
                 keyboard: { closeWindow: (rev)=>post('window.close',{rev}), subscribe: (fn)=>{ listeners.shortcuts.add(fn); return ()=>listeners.shortcuts.delete(fn); } },
-                shortcuts: { get: async(defs)=>({definitions: defs||[], bindings:{}, revision:0}), edit: async()=>({ok:false, revision:0, bindings:{}}), recording: async()=>{}, subscribe: (fn)=>{ const wrap=()=>{}; return ()=>{}; } },
+                // 上游 DesktopShortcutsApi 期望 ShortcutConfigSnapshot {revision,sequence,document,status,error,usingDefaults}；
+                // 旧 stub 返回 {definitions,bindings,revision} 会让 snapshot.sequence 为 undefined（配置永不生效），
+                // 且 edit 结果缺 snapshot 字段导致 result.snapshot.sequence 直接 TypeError。Android 无桌面快捷键持久化：
+                // 读返回「就绪 + 全默认」快照，写如实返回 write-failed（形状与上游 ShortcutSaveResult 一致）。
+                shortcuts: {
+                  snapshot: () => ({ revision: 'android-no-preference', sequence: 0, document: { schemaVersion: 1, profiles: {} }, status: 'ready', error: null, usingDefaults: true }),
+                  get: async (defs) => window.dshDesktop.shortcuts.snapshot(),
+                  edit: async (edit, rev) => ({ status: 'write-failed', snapshot: window.dshDesktop.shortcuts.snapshot() }),
+                  recording: async () => {},
+                  subscribe: (fn)=>{ listeners.shortcuts.add(fn); return ()=>listeners.shortcuts.delete(fn); }
+                },
                 deviceInfo: () => post('device.info').then(r=>r && r.value ? r.value : ''),
                 updates: {
-                  channels: { get: async()=>({channel:'stable'}), set: async(c)=>({ok:false, channel:c, error:'unsupported'}), subscribe: (fn)=>{ listeners.channel.add(fn); return ()=>listeners.channel.delete(fn); } },
+                  // 上游 DesktopChannelState 要求 {channel, packagedChannel, changing}；DesktopChannelChangeResult
+                  // 要求 {kind:'applied'|'unchanged'|'failed', state, reason?}。旧 stub 的 {channel:'stable'} 与
+                  // {ok:false,...} 形状都会让 UI 状态机拿到 undefined 字段。Android 无应用内更新通道：
+                  // 读恒为 stable 且不在切换中，选另一通道时如实返回 failed/apply。
+                  channels: {
+                    get: async()=>({ channel:'stable', packagedChannel:'stable', changing:false }),
+                    set: async(c)=>({ kind:'failed', state:{ channel:'stable', packagedChannel:'stable', changing:false }, reason:'apply' }),
+                    subscribe: (fn)=>{ listeners.channel.add(fn); return ()=>listeners.channel.delete(fn); }
+                  },
                   status: async()=>({phase:'idle'}),
                   open: async()=>post('settings.openAppDetails',{}),
                   subscribe: (fn)=>{ listeners.updates.add(fn); return ()=>listeners.updates.delete(fn); }

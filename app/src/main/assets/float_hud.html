@@ -1,0 +1,694 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Deepseek Harness Android</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: transparent;
+    font-family: "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif;
+    color: var(--text);
+    -webkit-user-select: none; user-select: none;
+  }
+  body {
+    --avatar: 48px;
+    --collapsed: 60px;
+    --out-w: 216px;
+    --gap: 8px;
+    --bg: #ffffff;
+    --bg-hover: rgba(0, 0, 0, 0.05);
+    --surface: rgba(255, 255, 255, 0.94);
+    --surface-solid: #ffffff;
+    --text: #0f1115;
+    --text-2: #61666b;
+    --text-3: #81858c;
+    --border: rgba(0, 0, 0, 0.12);
+    --brand: #4176e6;
+    --brand-soft: #edf3fe;
+    --send-bg: #4176e6;
+    --send-text: #ffffff;
+    --danger: #ef4444;
+    --warn: #b45309;
+  }
+  body.dark {
+    --bg: #1b1b1c;
+    --bg-hover: rgba(255, 255, 255, 0.08);
+    --surface: rgba(24, 24, 26, 0.92);
+    --surface-solid: #1b1b1c;
+    --text: #ebeef2;
+    --text-2: #979da6;
+    --text-3: #81858c;
+    --border: rgba(255, 255, 255, 0.14);
+    --brand: #5686fe;
+    --brand-soft: #1f2a44;
+    --send-bg: #5686fe;
+    --send-text: #ffffff;
+    --danger: #f25a5a;
+    --warn: #e0a458;
+  }
+
+  /* ---------------- 胶囊：圆形头像 | 输出框 / 下方回答区 ---------------- */
+  .capsule {
+    display: grid;
+    grid-template-columns: var(--avatar) var(--out-w);
+    grid-template-rows: auto auto;
+    gap: var(--gap) var(--gap);
+    width: 100%; height: auto;
+    background: transparent;
+  }
+  body.collapsed .capsule {
+    display: block; position: relative;
+    width: var(--collapsed); height: var(--collapsed);
+    margin: 0;
+  }
+  body.collapsed .output, body.collapsed .answer { display: none; }
+
+  .avatar {
+    grid-column: 1; grid-row: 1;
+    position: relative;
+    width: var(--avatar); height: var(--avatar); flex: none;
+    border-radius: 50%;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+    touch-action: none; cursor: pointer;
+  }
+  body.collapsed .avatar {
+    position: absolute; left: 6px; top: 6px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+  }
+  /* 头像贴右缘展开（mode-left）：输出框在左，头像在右 */
+  body.mode-left .capsule { grid-template-columns: var(--out-w) var(--avatar); }
+  body.mode-left .avatar { grid-column: 2; grid-row: 1; }
+  body.mode-left .output { grid-column: 1; grid-row: 1; }
+  .avatar:active { opacity: 0.82; }
+  .avatar-icon {
+    width: 100%; height: 100%; border-radius: 50%;
+    display: block; object-fit: cover; background: #fff;
+  }
+  @keyframes hud-pulse {
+    0%, 100% { transform: scale(0.94); opacity: 0.5; }
+    50% { transform: scale(1.05); opacity: 1; }
+  }
+  .avatar.busy::after {
+    content: ''; position: absolute; inset: -4px;
+    border-radius: 50%; border: 2px solid var(--brand);
+    animation: hud-pulse 1.15s ease-in-out infinite;
+  }
+  .badge {
+    position: absolute; right: -3px; top: -3px;
+    min-width: 18px; height: 18px; padding: 0 4px;
+    border-radius: 9px; background: var(--danger);
+    border: 2px solid var(--surface-solid);
+    display: none; align-items: center; justify-content: center;
+    color: #fff; font-size: 11px; font-weight: 600; line-height: 1;
+  }
+  body.badge-error .badge { display: flex; background: var(--danger); }
+  body.badge-attention .badge { display: flex; background: var(--warn); }
+
+  /* 输出框：固定空间内流式显示，不出现滚动条，不做羽化 */
+  .output {
+    grid-column: 2; grid-row: 1;
+    width: var(--out-w); height: 48px; max-height: 48px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--surface);
+    padding: 6px 10px;
+    overflow: hidden;
+  }
+  .output::-webkit-scrollbar { display: none; }
+  /* 输出内容是一条连续文本流：思考内容仅用更浅的颜色标注，不单独划区。
+     固定空间内不折行、不出现滚动条；超出行宽时整行水平循环滚动。 */
+  /* 选项状态：单行，超出行宽时水平循环滚动 */
+  .output { display: flex; align-items: center; }
+  /* 对话状态：flex 列 + 底对齐，内容始终锚定最末尾两行，超出向上裁切。
+     纯 CSS 保证「只显示末尾两行」，不依赖 scrollTop / rAF（后台也成立）。 */
+  .output.chat { display: flex; flex-direction: column; justify-content: flex-end; align-items: stretch; }
+  .output.chat .out-stream { flex: none; }
+  .out-stream {
+    width: 100%; min-width: 0;
+    white-space: nowrap; overflow: hidden;
+    font-size: 13px; line-height: 26px;
+    -webkit-user-select: text; user-select: text;
+  }
+  .out-stream.wrap {
+    white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+    line-height: 18px;
+  }
+  .out-inner { display: inline-block; white-space: nowrap; }
+  .out-stream.wrap .out-inner { display: inline; white-space: pre-wrap; }
+  .out-inner .sep { display: inline-block; width: 40px; }
+  .out-stream.marquee .out-inner { animation: hud-marquee 10s linear infinite; will-change: transform; }
+  /* 思维链与正文同一条文本流，仅以颜色区分：思考浅灰、正文近黑，不单独划区。 */
+  .t-think { color: #9ca3af; }
+  .t-text { color: var(--text); }
+  .out-hint { font-size: 12px; line-height: 1.45; color: var(--text-3); }
+  .out-user { font-size: 10px; line-height: 1.4; color: var(--text-3); margin-bottom: 2px; }
+
+  /* 回答区：多选/单选选项 + 文本输入 + 发送 */
+  .answer {
+    grid-column: 1 / -1; grid-row: 2;
+    display: flex; flex-direction: column; gap: 6px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--surface);
+    padding: 8px;
+  }
+  .answer-title {
+    font-size: 12px; line-height: 18px; color: var(--text-2);
+    display: flex; align-items: center; gap: 5px;
+  }
+  .answer-title .ic { color: var(--warn); display: inline-flex; }
+  .answer-title .ic svg { width: 13px; height: 13px; display: block; }
+  .answer-title .mode {
+    margin-left: auto; font-size: 11px; color: var(--text-3);
+  }
+  .options {
+    display: flex; flex-direction: column; gap: 6px;
+    max-height: 150px; overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .options::-webkit-scrollbar { display: none; }
+  .option {
+    display: flex; align-items: center; gap: 8px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7px 9px;
+    font-size: 13px; line-height: 18px; color: var(--text);
+    cursor: pointer; touch-action: manipulation;
+  }
+  .option:active { background: var(--bg-hover); }
+  .option.selected { border-color: var(--brand); background: var(--brand-soft); }
+  .option .box {
+    flex: none; width: 16px; height: 16px;
+    border: 1.5px solid var(--border); border-radius: 4.5px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; line-height: 1; color: transparent;
+  }
+  .option.single .box { border-radius: 50%; }
+  .option.selected .box { border-color: var(--brand); background: var(--brand); color: #fff; }
+  .option .label {
+    flex: 1; min-width: 0;
+    white-space: nowrap; overflow: hidden; display: block;
+  }
+  .option .label-inner { display: inline-block; white-space: nowrap; }
+  .option .label-inner .sep { display: inline-block; width: 36px; }
+  .option.marquee .label-inner { animation: hud-marquee 8s linear infinite; will-change: transform; }
+  @keyframes hud-marquee {
+    from { transform: translateX(0); }
+    to { transform: translateX(-50%); }
+  }
+
+  .composer {
+    display: flex; align-items: center; gap: 8px;
+  }
+  /* 自由文本行：与选项同构（复选框 + 内容），输入内容即视为勾选 */
+  .text-opt {
+    flex: 1; min-width: 0;
+    display: flex; align-items: center; gap: 8px;
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 6px 10px; cursor: text;
+  }
+  .text-opt:focus-within { border-color: var(--brand); }
+  .text-opt .box {
+    flex: none; width: 16px; height: 16px;
+    border: 1.5px solid var(--border); border-radius: 4.5px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; line-height: 1; color: transparent;
+  }
+  .text-opt.selected .box { border-color: var(--brand); background: var(--brand); color: #fff; }
+  /* 单选卡 / 无选项卡：文本行不画勾选框，避免单选与多选控件混在一张卡里 */
+  .answer:not(.multi) .text-opt .box { display: none; }
+  .answer:not(.multi) .text-opt { padding-left: 12px; }
+  /* 审批卡（allowText=false）：只认选项，隐藏自由文本行 */
+  .answer.no-text .text-opt { display: none; }
+  .answer.no-text .composer { justify-content: flex-end; }
+  #input {
+    flex: 1; min-width: 0; margin: 0; padding: 2px 0;
+    border: 0; border-bottom: 1px solid var(--border); outline: 0; resize: none;
+    background: transparent; color: var(--text);
+    font: inherit; font-size: 13px; line-height: 20px;
+    height: 20px; max-height: 80px;
+    -webkit-user-select: text; user-select: text;
+  }
+  #input::placeholder { color: var(--text-3); }
+  .send-btn {
+    flex: none; width: 30px; height: 30px; padding: 0; border: 0;
+    border-radius: 50%; background: var(--send-bg); color: var(--send-text);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; touch-action: manipulation;
+    align-self: center;
+    transition: opacity 0.15s ease, transform 0.1s ease;
+  }
+  .send-btn:disabled { opacity: 0.38; }
+  .send-btn:active:not(:disabled) { transform: scale(0.94); }
+  .send-btn svg { width: 15px; height: 15px; display: block; }
+</style>
+</head>
+<body class="collapsed">
+  <div id="capsule" class="capsule">
+    <div id="avatar" class="avatar" role="button" aria-label="展开悬浮助手">
+      <img id="avatarIcon" class="avatar-icon" src="__APP_ICON__" alt="">
+      <span id="badge" class="badge"></span>
+    </div>
+
+    <div id="output" class="output"></div>
+
+    <div id="answer" class="answer">
+      <div id="answerTitle" class="answer-title"></div>
+      <div id="options" class="options"></div>
+      <div class="composer">
+        <div id="textOpt" class="text-opt">
+          <span id="textBox" class="box">✓</span>
+          <textarea id="input" rows="1" placeholder="发消息…" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+        </div>
+        <button id="sendBtn" class="send-btn" type="button" aria-label="发送" disabled>
+          <svg viewBox="0 0 16 16" fill="none"><path d="M8 12.5V3.5M8 3.5L4.2 7.3M8 3.5L11.8 7.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+
+  var state = { expanded: false, mode: 'right', snapshot: null, sending: false };
+  var lastOutputSig = '';
+  var lastAnswerSig = '';
+  var selected = {};      // option label -> true（多选累积）
+  var answerPrompt = null;
+
+  var avatarEl = document.getElementById('avatar');
+  var outputEl = document.getElementById('output');
+  var answerEl = document.getElementById('answer');
+  var answerTitleEl = document.getElementById('answerTitle');
+  var optionsEl = document.getElementById('options');
+  var inputEl = document.getElementById('input');
+  var sendBtn = document.getElementById('sendBtn');
+  var badgeEl = document.getElementById('badge');
+
+  function bridge(name) {
+    var b = window.DSHHudBridge;
+    if (!b || typeof b[name] !== 'function') return false;
+    try { b[name].apply(b, Array.prototype.slice.call(arguments, 1)); return true; }
+    catch (e) { return false; }
+  }
+
+  function el(tag, cls) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    return n;
+  }
+
+  function hashStr(s) {
+    var h = 5381;
+    for (var i = 0; i < s.length; i++) h = (((h << 5) + h) ^ s.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  }
+
+  function rgba(hex, alpha) {
+    var m = String(hex || '').match(/^#?([0-9a-f]{6})$/i);
+    if (!m) return null;
+    var n = parseInt(m[1], 16);
+    return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + alpha + ')';
+  }
+
+  function applyTheme(style) {
+    if (!style) return;
+    document.body.classList.toggle('dark', style.dark === true);
+    var r = document.body.style;
+    if (style.panel) {
+      r.setProperty('--bg', style.panel);
+      r.setProperty('--surface-solid', style.panel);
+      var surf = rgba(style.panel, style.dark ? 0.90 : 0.92);
+      if (surf) r.setProperty('--surface', surf);
+    }
+    if (style.primary) r.setProperty('--text', style.primary);
+    if (style.sendBg) r.setProperty('--send-bg', style.sendBg);
+    if (style.sendText) r.setProperty('--send-text', style.sendText);
+  }
+
+  /* 取最后一回合的助手内容：按 DOM 顺序把思考与正文合成有序片段，
+     思维链节点与正文节点是两条独立消息，必须合并，否则会丢其中一半。 */
+  function pickOutput(messages, optimistic) {
+    var cur = null, userText = '';
+    for (var i = 0; i < messages.length; i++) {
+      var m = messages[i] || {};
+      var t = String(m.text == null ? '' : m.text).trim();
+      var th = String(m.thinking == null ? '' : m.thinking).trim();
+      if (m.role === 'user') { userText = t; cur = null; continue; }
+      if (!t && !th) continue;
+      if (!cur) cur = [];
+      if (th) cur.push({ kind: 'think', full: th });
+      if (t) cur.push({ kind: 'text', full: t });
+    }
+    if (optimistic) userText = String(optimistic).trim();
+    return { last: cur, user: userText };
+  }
+
+  /* ---------------- 输出渲染 ----------------
+     输出框镜像页面当前的真实内容（数据侧增量多少就显示多少，不做逐字重放）。
+     思考与正文在同一条文本流里，只用颜色深浅区分，不单独划区。 */
+  var reveal = { parts: [], user: '', timer: null };
+
+  function stopReveal() {
+    if (reveal.timer) { clearInterval(reveal.timer); reveal.timer = null; }
+  }
+
+  function appendParts(parent, parts) {
+    for (var i = 0; i < parts.length; i++) {
+      var sp = el('span', parts[i].kind === 'think' ? 't-think' : 't-text');
+      sp.textContent = parts[i].full.slice(0, parts[i].shown);
+      parent.appendChild(sp);
+    }
+  }
+
+  function paintOutput() {
+    outputEl.innerHTML = '';
+    var mode = reveal.mode === 'prompt' ? 'prompt' : 'chat';
+    outputEl.classList.toggle('chat', mode === 'chat');
+    if (!reveal.parts.length) {
+      var hint = el('div', 'out-hint');
+      hint.textContent = '暂无内容';
+      outputEl.appendChild(hint);
+      return;
+    }
+    var stream = el('div', 'out-stream' + (mode === 'chat' ? ' wrap' : ''));
+    var inner = el('div', 'out-inner');
+    appendParts(inner, reveal.parts);
+    stream.appendChild(inner);
+    outputEl.appendChild(stream);
+    if (mode === 'chat') {
+      // 对话状态：不滚动条、不跑马灯，始终只露最末尾两行。
+      // 强制刷新布局后再滚到底，后台 rAF 不触发也能跟随最新内容。
+      void outputEl.offsetHeight;
+      outputEl.scrollTop = outputEl.scrollHeight;
+      requestAnimationFrame(function () { outputEl.scrollTop = outputEl.scrollHeight; });
+      return;
+    }
+    if (inner.scrollWidth > stream.clientWidth + 1) {
+      // 选项状态且超出可视行宽：复制一份做无缝水平循环滚动。
+      inner.textContent = '';
+      for (var h = 0; h < 2; h++) {
+        var half = el('span', 'half');
+        appendParts(half, reveal.parts);
+        half.appendChild(el('span', 'sep'));
+        inner.appendChild(half);
+      }
+      stream.classList.add('marquee');
+      inner.style.animationDuration = Math.max(6, Math.round(inner.scrollWidth / 40)) + 's';
+    }
+  }
+
+  function renderOutput() {
+    var snap = state.snapshot;
+    var prompts = (snap && snap.prompts) || [];
+    var parts = [];
+    var mode;
+    if (prompts.length) {
+      // 选项状态：输出框显示当前这条待确认的问题本身，而不是上一段对话。
+      var q = prompts[0];
+      var qtext = String(q.title || q.body || '').trim();
+      if (qtext) parts = [{ kind: 'text', full: qtext }];
+      mode = 'prompt:' + (q.id || '');
+    } else {
+      // 对话状态：显示最后一回合的 AI 输出（思考浅色 + 正文）。
+      var messages = (snap && snap.messages) || [];
+      var picked = pickOutput(messages, snap ? snap.optimistic : null);
+      parts = picked.last || [];
+      mode = 'chat';
+    }
+    var sig = mode + '|';
+    for (var i = 0; i < parts.length; i++) {
+      sig += parts[i].kind + ':' + parts[i].full.length + ':' + hashStr(parts[i].full) + ';';
+    }
+    if (!parts.length) sig += 'empty';
+    if (sig === lastOutputSig) return;
+    lastOutputSig = sig;
+
+    stopReveal();
+    reveal.mode = mode === 'chat' ? 'chat' : 'prompt';
+    if (!parts.length) {
+      reveal.parts = [];
+      paintOutput();
+      return;
+    }
+    // 直接镜像页面当前内容：不做任何逐字重放，流式进度完全由数据侧的真实增量驱动。
+    var next = [];
+    for (var n = 0; n < parts.length; n++) {
+      next.push({ kind: parts[n].kind, full: parts[n].full, shown: parts[n].full.length });
+    }
+    reveal.parts = next;
+    paintOutput();
+  }
+
+  /* ---------------- 回答区：多选/单选 + 文本 ---------------- */
+  function renderAnswer() {
+    var snap = state.snapshot;
+    var prompts = (snap && snap.prompts) || [];
+    var p = prompts.length ? prompts[0] : null;
+    var sig = p ? (p.id + '|' + JSON.stringify(p.options || []) + '|' + !!p.multiSelect + '|' + !!p.allowText) : 'none';
+    if (sig === lastAnswerSig) return;
+    lastAnswerSig = sig;
+
+    optionsEl.innerHTML = '';
+    answerPrompt = p;
+    // 单选还是多选完全由 AI 给的卡片类型决定，不做混合。
+    answerEl.classList.toggle('multi', !!p && !!p.multiSelect);
+    // 审批卡不接受自由文本：隐藏文本行，只留选项与发送。
+    answerEl.classList.toggle('no-text', !!p && p.allowText === false);
+    if (!p) {
+      answerTitleEl.innerHTML = '';
+      answerTitleEl.style.display = 'none';
+      selected = {};
+      // 卡片消失（已在别处作答）：解除发送中锁定。
+      state.sending = false;
+      return;
+    }
+    // 参考样式：不单独显示标题行，只保留选项与文本输入行
+    answerTitleEl.style.display = 'none';
+
+    selected = {};
+    var opts = p.options || [];
+    for (var i = 0; i < opts.length; i++) {
+      (function (opt) {
+        // key 必须在渲染作用域里声明：之前只在点击回调内声明，
+        // 下面的 setAttribute 引用未定义变量直接抛错，整行插不进 DOM，
+        // 表现为「悬浮窗只有输入框、没有选项」。
+        var key = opt.label || '';
+        var row = el('div', 'option' + (p.multiSelect ? '' : ' single'));
+        var box = el('span', 'box');
+        box.textContent = '✓';
+        var label = el('span', 'label');
+        var inner = el('span', 'label-inner');
+        inner.textContent = key;
+        label.appendChild(inner);
+        row.appendChild(box);
+        row.appendChild(label);
+        row.addEventListener('click', function () {
+          if (p.multiSelect) {
+            if (selected[key]) delete selected[key]; else selected[key] = true;
+          } else {
+            selected = {};
+            selected[key] = true;
+          }
+          refreshOptionStates();
+        });
+        row.setAttribute('data-label', key);
+        optionsEl.appendChild(row);
+      })(opts[i]);
+    }
+    refreshOptionStates();
+    // 窗口可能正在跟随内容高度/宽度重排，立刻量一次可能量到旧宽度，
+    // 所以再在下一帧与 120ms 后各补量一次（已标记 marquee 的行会跳过）。
+    measureOptionOverflow();
+    requestAnimationFrame(measureOptionOverflow);
+    setTimeout(measureOptionOverflow, 120);
+  }
+
+  /* 选项文字一行放不下时：复制一份并做无缝水平循环滚动。 */
+  function measureOptionOverflow() {
+    var rows = optionsEl.querySelectorAll('.option');
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      if (row.classList.contains('marquee')) continue;
+      var lab = row.querySelector('.label');
+      var inner = lab && lab.firstChild;
+      if (!inner) continue;
+      if (inner.scrollWidth <= lab.clientWidth + 1) continue;
+      var text = inner.textContent;
+      inner.textContent = '';
+      for (var h = 0; h < 2; h++) {
+        var half = el('span', 'half');
+        half.textContent = text;
+        var sep = el('span', 'sep');
+        half.appendChild(sep);
+        inner.appendChild(half);
+      }
+      row.classList.add('marquee');
+      inner.style.animationDuration = Math.max(5, Math.round(inner.scrollWidth / 36)) + 's';
+    }
+  }
+
+  function refreshOptionStates() {
+    var rows = optionsEl.querySelectorAll('.option');
+    for (var i = 0; i < rows.length; i++) {
+      var key = rows[i].getAttribute('data-label');
+      if (selected[key]) rows[i].classList.add('selected');
+      else rows[i].classList.remove('selected');
+    }
+    updateSend();
+  }
+
+  function selectedLabels() {
+    var out = [];
+    for (var k in selected) if (selected[k]) out.push(k);
+    return out;
+  }
+
+  function updateSend() {
+    // 审批卡（allowText=false）不接受自由文本：只认选项，文本行也隐藏。
+    var allowText = !answerPrompt || answerPrompt.allowText !== false;
+    var hasText = allowText && inputEl.value.trim().length > 0;
+    var hasPick = selectedLabels().length > 0;
+    var textOpt = document.getElementById('textOpt');
+    if (textOpt) textOpt.classList.toggle('selected', hasText);
+    sendBtn.disabled = state.sending || (!hasText && !hasPick);
+  }
+
+  function doSend() {
+    if (state.sending) return;
+    var text = inputEl.value.trim();
+    var labels = selectedLabels();
+    if (answerPrompt && (labels.length || text)) {
+      state.sending = true;
+      updateSend();
+      // 结果由页面经 __hudOnAnswerResult 如实回传；不再假设立即成功。
+      if (!bridge('answer', answerPrompt.id, labels.join('\u0001'), text)) {
+        state.sending = false; updateSend();
+      }
+      return;
+    }
+    if (!text) return;
+    state.sending = true;
+    updateSend();
+    if (!bridge('send', text)) { state.sending = false; updateSend(); }
+  }
+
+  function render() {
+    document.body.classList.toggle('collapsed', !state.expanded);
+    document.body.classList.toggle('mode-left', state.mode === 'left');
+    if (state.snapshot) applyTheme(state.snapshot.style);
+    var snap = state.snapshot || {};
+    var error = !!snap.error;
+    var attention = !error && !!(snap.prompts && snap.prompts.length);
+    document.body.classList.toggle('badge-error', error);
+    document.body.classList.toggle('badge-attention', attention);
+    avatarEl.classList.toggle('busy', !!snap.busy && !error);
+    badgeEl.textContent = error ? '!' : (attention ? String(snap.prompts.length) : '');
+    renderAnswer();
+    renderOutput();
+    updateSend();
+    reportHeight();
+  }
+
+  var lastReportedHeight = 0;
+  function reportHeight() {
+    if (!state.expanded) { lastReportedHeight = 0; return; }
+    var h = Math.ceil(document.getElementById('capsule').getBoundingClientRect().height);
+    if (h > 0 && Math.abs(h - lastReportedHeight) > 3) {
+      lastReportedHeight = h;
+      bridge('layoutHeight', h);
+    }
+  }
+
+  window.__hudSetExpanded = function (v, mode) {
+    state.expanded = !!v;
+    if (mode) state.mode = mode;
+    render();
+  };
+
+  window.__hudApply = function (snapshot) {
+    if (!snapshot) return;
+    state.snapshot = snapshot;
+    render();
+  };
+
+  window.__hudOnSendResult = function (result) {
+    state.sending = false;
+    if (result && result.ok) {
+      inputEl.value = '';
+      inputEl.style.height = 'auto';
+      selected = {};
+      refreshOptionStates();
+    }
+    updateSend();
+  };
+
+  /* 页面回传的真实作答结果：成功才清空输入与勾选；失败保留输入并提示。 */
+  window.__hudOnAnswerResult = function (result) {
+    state.sending = false;
+    if (result && result.ok) {
+      inputEl.value = '';
+      inputEl.style.height = 'auto';
+      selected = {};
+      refreshOptionStates();
+    }
+    updateSend();
+  };
+
+  inputEl.addEventListener('input', function () {
+    inputEl.style.height = 'auto';
+    inputEl.style.height = Math.min(inputEl.scrollHeight, 84) + 'px';
+    updateSend();
+  });
+  inputEl.addEventListener('focus', function () {
+    document.body.classList.add('focused');
+    bridge('focusInput');
+  });
+  inputEl.addEventListener('blur', function () {
+    document.body.classList.remove('focused');
+  });
+  inputEl.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doSend(); }
+  });
+  sendBtn.addEventListener('pointerdown', function (e) { e.preventDefault(); doSend(); });
+
+  /* 拖动只绑在图标上：输出框需要正常滚动 */
+  var dragging = false, moved = false, startX = 0, startY = 0, lastX = 0, lastY = 0;
+  avatarEl.addEventListener('pointerdown', function (e) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    dragging = true; moved = false;
+    startX = e.screenX; startY = e.screenY;
+    lastX = e.screenX; lastY = e.screenY;
+    try { avatarEl.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+  avatarEl.addEventListener('pointermove', function (e) {
+    if (!dragging) return;
+    var dx = e.screenX - startX, dy = e.screenY - startY;
+    if (!moved && Math.sqrt(dx * dx + dy * dy) > 4) moved = true;
+    if (moved) {
+      e.preventDefault();
+      bridge('dragMove', e.screenX - lastX, e.screenY - lastY);
+      lastX = e.screenX; lastY = e.screenY;
+    }
+  });
+  function finishDrag(cancelled) {
+    if (!dragging) return;
+    dragging = false;
+    if (moved) { moved = false; bridge('dragEnd'); }
+    else if (!cancelled) bridge(state.expanded ? 'collapse' : 'expand');
+  }
+  avatarEl.addEventListener('pointerup', function () { finishDrag(false); });
+  avatarEl.addEventListener('pointercancel', function () { finishDrag(true); });
+
+  render();
+  bridge('ready');
+})();
+</script>
+</body>
+</html>

@@ -60,7 +60,9 @@ object ModelPickerStyleScript {
     'border-radius:12px!important;overflow:hidden!important;display:flex!important;flex-direction:column!important;}' +
     // 模型列表的滚动条：WebView 默认是叠加式、滚动时才出现，触摸下等于没有。
     // 显式给宽度与滑块颜色，让「下面还有内容」始终可见。
-    '[class*="XgL0oq_groups"]{scrollbar-width:thin;}' +
+    // 不要同时写 scrollbar-width：Chromium 121+ 会因此忽略下面的 ::-webkit-scrollbar，
+    // 滚动时两条滚动条样式来回切换，视觉上就是滚动条抽搐。
+    '[class*="XgL0oq_groups"]{overscroll-behavior:contain;scrollbar-gutter:stable;overflow-anchor:none;}' +
     '[class*="XgL0oq_groups"]::-webkit-scrollbar{width:10px!important;}' +
     '[class*="XgL0oq_groups"]::-webkit-scrollbar-thumb{background:rgba(120,120,120,0.55)!important;border-radius:5px!important;}' +
     '[class*="XgL0oq_groups"]::-webkit-scrollbar-track{background:rgba(120,120,120,0.10)!important;border-radius:5px!important;}';
@@ -112,11 +114,21 @@ object ModelPickerStyleScript {
         var r = menu.getBoundingClientRect();
         if (r.width === 0) return;
         // WebView 下 fit-content 会塌陷成最小宽度、展开动画把高度卡在 9px。
-        // 用固定宽度贴合最长文字（约 144px + padding）+ 强制最小高度包住 3 行。
-        var w = 200;
+        // 宽度基线放宽到 340px，足够容纳 "模型名 · x0.00 限时免费/Pro Only" 这类
+        // 最长的 WorkBuddy 标签行；若未来仍有更长的行被裁切，再按实际 scrollWidth
+        // 放宽一次（上限 420px，与上游 max-width 一致），避免来回抖动。
+        var maxW = Math.min(420, Math.round(innerWidth - 24));
+        var w = Math.min(maxW, 340);
+        var needW = 0;
+        Array.prototype.forEach.call(menu.querySelectorAll('[class*="XgL0oq_modelName"]'), function (n) {
+          var sw = n.scrollWidth || 0;
+          var cw = n.clientWidth || 0;
+          if (sw > cw + 1) needW = Math.max(needW, sw + 58);
+        });
+        if (needW > w) w = Math.min(maxW, Math.min(420, Math.round(needW)));
         setStyle(menu, 'width', w + 'px');
         setStyle(menu, 'min-width', w + 'px');
-        setStyle(menu, 'max-width', 'calc(100vw - 24px)');
+        setStyle(menu, 'max-width', maxW + 'px');
         setStyle(menu, 'position', 'fixed');
         setStyle(menu, 'right', 'auto');
         setStyle(menu, 'bottom', 'auto');
@@ -156,14 +168,39 @@ object ModelPickerStyleScript {
       stopTicker();
     }
   }
-  function onMutation() {
+  function onMutation(records) {
+    // 以前任何 DOM 变化（尤其后台流式输出逐字追加）都会触发 fixMenus，
+    // 菜单打开时每次 token 都重新量布局并重设样式，滚动条跟着抖动。
+    // 现在只在「菜单出现/消失」或「变更发生在菜单内部」时处理，其余变更忽略。
+    var hasMenu = document.querySelector('[class*="XgL0oq_menu"]') !== null;
+    if (!hasMenu) {
+      if (menusPresent) { menusPresent = false; stopTicker(); }
+      return;
+    }
+    var relevant = !menusPresent;
+    if (!relevant && records) {
+      for (var i = 0; i < records.length; i++) {
+        var t = records[i].target;
+        var el = t && t.nodeType === 1 ? t : (t && t.parentElement);
+        if (!el || !el.closest) continue;
+        if (el.closest('[class*="XgL0oq_menu"]')) { relevant = true; break; }
+        if (t && t.nodeType === 1 && t.querySelector && t.querySelector('[class*="XgL0oq_menu"]')) { relevant = true; break; }
+      }
+    }
+    if (!relevant) return;
     fixMenus();
     syncTicker();
   }
   function schedule() {
     try {
       var mo = new MutationObserver(onMutation);
-      mo.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true, attributeFilter: ['style','class'] });
+      mo.observe(document.documentElement || document, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['style','class'],
+      });
       fixMenus();
       syncTicker();
     } catch (e) {}

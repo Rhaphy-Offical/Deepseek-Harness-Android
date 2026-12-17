@@ -159,7 +159,7 @@ class DeviceShell(private val context: Context) {
      * @param command 完整命令行，由调用方拼装；这里不做 shell 解析，避免引号歧义。
      * @param cwd 工作目录，null 表示应用私有目录。
      */
-    fun exec(command: String, cwd: String? = null, timeoutMs: Int = 30_000): Result {
+    fun exec(command: String, cwd: String? = null, timeoutMs: Int = 120_000): Result {
         val trimmed = command.trim()
         if (trimmed.isEmpty()) return Result(0, "", "", "shell")
 
@@ -170,9 +170,17 @@ class DeviceShell(private val context: Context) {
         DshCtlCommand.probe(trimmed)?.let { probeOutput ->
             return Result(0, if (probeOutput.endsWith("\n")) probeOutput else "$probeOutput\n", "", "dshctl")
         }
-        // 生成执行计划：dshctl 调用点被换成「展开参数 + 打标记」的 shell 片段，
-        // 其余原样保留。整条命令只跑一次，$var 与复合语句都交给 shell 自己处理。
-        val plan = DshCtlCommand.plan(trimmed)
+        // 生成执行计划：静态参数的 dshctl 在管道/重定向/命令替换里先宿主求值再写回真实输出；
+        // 其余调用点仍用「展开参数 + 打标记」片段，整条命令只跑一次。
+        val evaluate: (String) -> String? = { line -> builtinHandler?.invoke(line) }
+        val runInner: (String) -> String? = { inner ->
+            try {
+                exec(inner, cwd, timeoutMs).stdout
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val plan = DshCtlCommand.plan(trimmed, evaluate, runInner)
         if (plan != null) {
             val executed = execSingleShell(plan.rewritten, cwd, timeoutMs)
             val resolved = DshCtlCommand.resolve(executed.stdout, plan) { line ->
@@ -180,25 +188,224 @@ class DeviceShell(private val context: Context) {
             }
             return executed.copy(stdout = resolved)
         }
-        // 命令里出现了 dshctl 但写法无法安全拦截（管道/重定向/命令替换）：
+        // 命令里出现了 dshctl 但写法仍无法安全拦截（动态参数 + 重定向等）：
         // 明确报错，而不是让它掉进 shell 变成 127 not found。
         if (mentionsDshctl(trimmed)) {
             return Result(
                 126, "",
-                "PRIVILEGE_UNSUPPORTED: dshctl 是宿主内建命令，暂不支持出现在管道、重定向或命令替换中；" +
-                    "请把 dshctl 单独执行，再用变量承接结果。",
+                "PRIVILEGE_UNSUPPORTED: dshctl 是宿主内建命令，此写法（动态参数+重定向）暂不支持；" +
+                    "静态参数可放在管道/重定向/$(...) 中，动态参数请拆开执行再用变量承接结果。",
                 "dshctl",
             )
         }
+        execRuntimeCompat(trimmed, cwd, timeoutMs)?.let { return it }
         return execSingleShell(trimmed, cwd, timeoutMs)
     }
 
-    /** 命令解析后，是否存在以 dshctl 为 argv[0] 的调用点。 */
+    /** 命令解析后，是否存在以 dshctl 为 argv[0] 的调用点（含命令替换内部）。 */
     private fun mentionsDshctl(command: String): Boolean =
         ShellParser.parse(command).any { segment ->
             val idx = segment.commandTokenIndex()
             idx >= 0 && segment.tokens[idx].text.equals("dshctl", ignoreCase = true)
+        } || Regex("\\$\\([^)]*\\bdshctl\\b").containsMatchIn(command)
+
+    /**
+     * pip/npm 运行时兼容层（B3/C1/C2）：
+     *  - `pip install a b c` 批量安装改为逐个安装：一个包没有 wheel/编译失败不会拖累其它包；
+     *  - 无编译器导致的构建失败附带明确提示（C1）；
+     *  - fastapi 与 pydantic v1 不兼容时自动降级 fastapi 到 0.99.x（C2）；
+     *  - npm install -g 遇到 EEXIST 残留 bin 链接时自动清理并重试一次（B3）。
+     */
+    private fun execRuntimeCompat(command: String, cwd: String?, timeoutMs: Int): Result? {
+        if (command.contains('\n') || command.contains('`') || command.contains("$(") ||
+            command.contains('|') || command.contains('>') || command.contains('<')
+        ) return null
+        val segments = ShellParser.parse(command)
+        if (segments.size != 1) return null
+        val seg = segments.first()
+        if (seg.commandTokenIndex() != 0) return null
+        val words = seg.tokens.map { it.text }
+        if (words.isEmpty()) return null
+        if (words.any { it.equals("dshctl", ignoreCase = true) }) return null
+
+        if (words[0] == "npm") {
+            if (!words.any { it == "install" || it == "i" || it == "add" }) return null
+            if (!words.any { it == "-g" || it == "--global" }) return null
+            return runNpmInstallCompat(command, words, cwd, timeoutMs)
         }
+
+        val pipPrefixLen = when {
+            words[0] == "pip" || words[0] == "pip3" -> 1
+            words[0] == "python" || words[0] == "python3" -> {
+                if (words.getOrNull(1) == "-m" && words.getOrNull(2) == "pip") 3 else return null
+            }
+            else -> return null
+        }
+        if (words.getOrNull(pipPrefixLen) != "install") return null
+        return runPipInstallCompat(words, pipPrefixLen, cwd, timeoutMs)
+    }
+
+    private fun runNpmInstallCompat(command: String, words: List<String>, cwd: String?, timeoutMs: Int): Result {
+        val first = execSingleShell(command, cwd, timeoutMs)
+        if (first.exitCode == 0) return first
+        val blob = first.stdout + "\n" + first.stderr
+        if (!blob.contains("EEXIST")) return first
+        val paths = LinkedHashSet<String>()
+        Regex("""(?:npm error path|File exists:)[ \t]+'?([^'"\s]+)'?""").findAll(blob)
+            .forEach { paths.add(it.groupValues[1].trimEnd(':').trim()) }
+        Regex("""EEXIST:[^\n]*?symlink '([^']+)'""").findAll(blob)
+            .forEach { paths.add(it.groupValues[1]) }
+        val safe = paths.filter { it.startsWith("/") && it.contains("/bin/") && !it.contains("..") }
+        if (safe.isEmpty()) return first
+        for (path in safe) {
+            execSingleShell("rm -f ${ShellParser.shellQuote(path)}", null, 10_000)
+        }
+        val retry = execSingleShell(command, cwd, timeoutMs)
+        return retry.copy(
+            stdout = "已自动清理 npm 残留文件（${safe.joinToString(", ")}）后重试。\n" + retry.stdout,
+            stderr = retry.stderr,
+        )
+    }
+
+    /** 参数按需加引号；命令词/普通包名保持原样，避免破坏 NativeRuntime 的 `pip/python` 识别。 */
+    private fun shellWord(s: String): String =
+        if (Regex("^[A-Za-z0-9_@%+=:,./-]+$").matches(s)) s else ShellParser.shellQuote(s)
+
+    private fun runPipInstallCompat(
+        words: List<String>,
+        prefixLen: Int,
+        cwd: String?,
+        timeoutMs: Int,
+    ): Result {
+        val installArgs = words.drop(prefixLen + 1)
+        // 需求文件/可编辑安装/约束文件不拆包，保持 pip 原语义。
+        if (installArgs.any { it in setOf("-r", "--requirement", "-e", "--editable", "-c", "--constraint", "--", "-f", "--find-links") }) {
+            return execSingleShell(words.joinToString(" ") { shellWord(it) }, cwd, timeoutMs)
+        }
+        val valueOpts = setOf(
+            "-i", "--index-url", "--extra-index-url", "-t", "--target", "--prefix", "--root",
+            "--platform", "--python-version", "--implementation", "--abi", "--only-binary", "--no-binary",
+            "--config-settings", "--cache-dir", "--timeout", "--retries",
+        )
+        val opts = mutableListOf<String>()
+        val pkgs = mutableListOf<String>()
+        var i = 0
+        while (i < installArgs.size) {
+            val w = installArgs[i]
+            if (w.startsWith("-")) {
+                opts.add(w)
+                if (w in valueOpts && i + 1 < installArgs.size) {
+                    opts.add(installArgs[i + 1])
+                    i += 2
+                } else i++
+            } else {
+                if (w.contains("://") || w.startsWith("git+") || w.startsWith("file:") ||
+                    w.endsWith(".whl") || w.endsWith(".tar.gz") || w.endsWith(".zip") ||
+                    w.startsWith(".") || w.startsWith("/") || w.contains("*") || w.contains("?")
+                ) {
+                    i++
+                    // 路径/URL/通配符参数不拆包，整批原样执行。
+                    return execSingleShell(words.joinToString(" ") { shellWord(it) }, cwd, timeoutMs)
+                }
+                pkgs.add(w)
+                i++
+            }
+        }
+        if (pkgs.isEmpty()) {
+            return execSingleShell(words.joinToString(" ") { shellWord(it) }, cwd, timeoutMs)
+        }
+        val prefix = words.take(prefixLen)
+        fun build(pkg: String): String =
+            (prefix + "install" + opts + pkg).joinToString(" ") { shellWord(it) }
+
+        val results = mutableListOf<Pair<String, Result>>()
+        if (pkgs.size == 1) {
+            val cmd = if (opts.any { it.startsWith("--only-binary") || it.startsWith("--no-binary") }) {
+                build(pkgs[0])
+            } else build(pkgs[0])
+            results.add(pkgs[0] to execSingleShell(cmd, cwd, timeoutMs))
+        } else {
+            // 逐个安装：某个包缺 wheel / 编译失败时，其余包仍保持已安装状态。
+            for (pkg in pkgs) {
+                val r = execSingleShell(build(pkg), cwd, timeoutMs)
+                results.add(pkg to r)
+            }
+        }
+        val stdout = StringBuilder()
+        val stderr = StringBuilder()
+        var exit = 0
+        val failed = mutableListOf<String>()
+        val ok = mutableListOf<String>()
+        for ((pkg, r) in results) {
+            if (r.exitCode == 0) ok.add(pkg) else {
+                failed.add(pkg)
+                if (exit == 0) exit = r.exitCode
+            }
+            if (results.size > 1) {
+                stdout.append("==> ").append(pkg).append(" (exit ").append(r.exitCode).append(")\n")
+            }
+            if (r.stdout.isNotEmpty()) stdout.append(r.stdout).append(if (r.stdout.endsWith("\n")) "" else "\n")
+            if (r.stderr.isNotEmpty()) stderr.append(r.stderr).append(if (r.stderr.endsWith("\n")) "" else "\n")
+            if (r.exitCode != 0 && looksLikeMissingCompiler(r.stdout + "\n" + r.stderr)) {
+                stderr.append(
+                    "提示：当前 Android 环境没有 C/C++ 编译器，该包只提供源码包（无 Android 预编译 wheel），" +
+                        "无法在本机编译安装。可加 --only-binary=:all: 快速确认，或改用纯 Python/纯 JS 替代方案。\n",
+                )
+            }
+        }
+        if (results.size > 1) {
+            stdout.append("pip 逐个安装结果：成功 ${ok.size} 个").append(if (ok.isNotEmpty()) "（${ok.joinToString(", ")}）" else "")
+                .append("，失败 ${failed.size} 个").append(if (failed.isNotEmpty()) "（${failed.joinToString(", ")}）" else "")
+                .append("。\n")
+        }
+        val touched = pkgs.any {
+            val n = it.substringBefore("==").substringBefore(">=").substringBefore("<").lowercase()
+            n == "fastapi" || n == "pydantic"
+        }
+        if (exit == 0 && touched) {
+            val fixNote = fixFastapiPydanticCompat(words, timeoutMs)
+            if (fixNote != null) stdout.append(fixNote)
+        }
+        val backend = results.lastOrNull()?.second?.backend ?: "shell"
+        return Result(exit, stdout.toString(), stderr.toString(), backend)
+    }
+
+    private fun looksLikeMissingCompiler(blob: String): Boolean {
+        val lower = blob.lowercase()
+        return lower.contains("failed building wheel") ||
+            lower.contains("command 'cc' failed") ||
+            lower.contains("clang: not found") ||
+            lower.contains("gcc: not found") ||
+            lower.contains("no such file or directory: 'clang'") ||
+            lower.contains("error: command 'clang' failed") ||
+            lower.contains("no module named 'setuptools'") && lower.contains("building wheel")
+    }
+
+    /**
+     * C2：Python 3.14 (Android) 没有 pydantic v2 的 wheel，pip 可能选出 fastapi 0.100+
+     * 与 pydantic v1 的组合，安装成功但 import 时报 TypeAdapter 缺失。这里做安装后快速校验，
+     * 不兼容则自动降级到兼容 pydantic v1 的 fastapi 0.99.x。
+     */
+    private fun fixFastapiPydanticCompat(pipWords: List<String>, timeoutMs: Int): String? {
+        val check = "import fastapi,pydantic\n" +
+            "fv=tuple(int(x) for x in fastapi.__version__.split('.')[:2])\n" +
+            "pv=int(pydantic.VERSION.split('.')[0])\n" +
+            "print('DSH_INCOMPAT' if (fv >= (0,100) and pv < 2) else 'DSH_OK')"
+        val checkResult = execSingleShell(
+            "python -c ${ShellParser.shellQuote(check)}", null, 30_000.coerceAtMost(timeoutMs),
+        )
+        if (checkResult.exitCode != 0 || !checkResult.stdout.contains("DSH_INCOMPAT")) return null
+        val prefix = if (pipWords[0].startsWith("python")) pipWords.take(3) else pipWords.take(1)
+        val fixCmd = (prefix + listOf("install", "fastapi>=0.99,<0.100"))
+            .joinToString(" ") { shellWord(it) }
+        val fixed = execSingleShell(fixCmd, null, timeoutMs)
+        return if (fixed.exitCode == 0) {
+            "检测到 fastapi 与 pydantic v1 不兼容，已自动降级安装 fastapi 0.99.x。\n"
+        } else {
+            "检测到 fastapi 与 pydantic v1 不兼容，自动降级失败：${fixed.stderr.takeLast(400)}\n" +
+                "可手动执行：pip install 'fastapi<0.100'\n"
+        }
+    }
 
     /** 一条不含 dshctl 拦截逻辑的普通命令执行（Android API 兼容层 + 后端选择）。 */
     private fun execSingleShell(trimmed: String, cwd: String?, timeoutMs: Int): Result {

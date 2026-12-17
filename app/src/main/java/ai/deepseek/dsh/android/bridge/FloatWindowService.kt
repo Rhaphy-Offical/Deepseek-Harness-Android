@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * 全局悬浮窗前台服务：只负责服务生命周期（前台服务、通知、START 命令），
- * 窗口与数据管线在 [FloatOverlayController]，共享状态在 [FloatSessionState]，
+ * 窗口与数据管线在 [FloatHudWindow]，共享状态在 [FloatSessionState]，
  * 回环 RPC 在 [FloatHostRpc]。
  *
  * 行为契约（与页面注入脚本、dshctl、模型工具 `overlay_show/hide` 对齐）：
@@ -33,16 +33,16 @@ import java.util.concurrent.TimeUnit
  * - 发送：preview 排队给页面脚本提交（promptAck 如实回执），classic 走
  *   带本机 token 的 session.prompt；绝不新建隐藏会话、不改会话文件。
  */
-class FloatWindowService : Service(), FloatOverlayController.Host {
+class FloatWindowService : Service(), FloatHudWindow.Host {
 
-    private var controller: FloatOverlayController? = null
+    private var controller: FloatHudWindow? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         appContext = applicationContext
-        controller = FloatOverlayController(applicationContext, this)
+        controller = FloatHudWindow(applicationContext, this)
         Log.i(TAG, "onCreate")
     }
 
@@ -107,7 +107,7 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
         }
         running = true
         instance = this
-        updateNotification(if (controller?.collapsed == false) "DSH 悬浮窗已展开" else "DSH 悬浮图标（点击展开）")
+        updateNotification(if (controller?.expanded == true) "DSH 悬浮窗已展开" else "DSH 悬浮图标（点击展开）")
         showLatch?.countDown()
         Log.i(TAG, "onStartCommand show startId=$startId")
         return START_STICKY
@@ -130,7 +130,7 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
         super.onDestroy()
     }
 
-    // ---- FloatOverlayController.Host ----
+    // ---- FloatHudWindow.Host ----
 
     override fun onWindowShapeChanged(expanded: Boolean) {
         updateNotification(if (expanded) "DSH 悬浮窗已展开" else "DSH 悬浮图标（点击展开）")
@@ -138,6 +138,27 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
 
     override fun wakePage(expression: String) {
         pageWaker?.invoke(expression)
+    }
+
+    /**
+     * 悬浮窗里点了确认框的某个选项：真正作答由页面完成
+     * （页面里对应的是 DSH 主对话的审批/选择卡片，点击那里才是真回答）。
+     */
+    override fun respondToPrompt(id: String, index: Int) {
+        if (id.isBlank()) return
+        val script = "window.__DSH_FLOAT_RESPOND__ && window.__DSH_FLOAT_RESPOND__(" +
+            JSONObject.quote(id) + "," + index.toString() + ")"
+        pageWaker?.invoke(script)
+    }
+
+    /**
+     * 回答区提交：选项（多选/单选）+ 自由文本。真正作答仍在页面里完成。
+     */
+    override fun answerInPrompt(id: String, labels: String, text: String) {
+        if (id.isBlank()) return
+        val script = "window.__DSH_FLOAT_ANSWER__ && window.__DSH_FLOAT_ANSWER__(" +
+            JSONObject.quote(id) + "," + JSONObject.quote(labels) + "," + JSONObject.quote(text) + ")"
+        pageWaker?.invoke(script)
     }
 
     // ---- 前台服务与通知 ----
@@ -247,6 +268,9 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
         @Volatile private var pageWaker: ((String) -> Unit)? = null
         fun setPageWaker(waker: (String) -> Unit) { pageWaker = waker }
 
+        /** 页面执行器是否就绪（MainActivity 已注入）。悬浮窗作答/发送据此如实判断能否送达。 */
+        fun isPageAvailable(): Boolean = pageWaker != null
+
         /** 展开/恢复时立即请求一次轮询刷新，避免首帧闪旧标题。 */
         fun refreshNow() {
             instance?.controller?.refreshNow()
@@ -311,6 +335,24 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
                 "progress" -> progress(context)
                 "send", "prompt" -> send(context, args)
                 "permission" -> permission(context, args)
+                // ---- 插件 API（v1） ----
+                "capabilities", "api" -> capabilities()
+                "state" -> status(context)
+                "toggle" -> toggle(context)
+                "expand" -> setExpanded(context, true)
+                "collapse" -> setExpanded(context, false)
+                "notify", "notice" -> notify(context, args)
+                "respond" -> respond(context, args)
+                "answer" -> answer(context, args)
+                "clearnotice", "clearnotify" -> {
+                    FloatSessionState.setPluginNotice(null, 0L)
+                    refreshNow()
+                    ok("cleared" to true)
+                }
+                "events" -> ok(
+                    "events" to FloatSessionState.eventsSince(args.optLong("since", 0L)),
+                    "seq" to FloatSessionState.currentEventSeq(),
+                )
                 // 页面脚本轮询取走悬浮窗输入框的消息（preview 模式必须走 Worker 会话）。
                 "pendingprompt" -> {
                     val p = takePendingPrompt()
@@ -319,9 +361,14 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
                         "text" to p.optString("text"), "sessionId" to (p.optString("sessionId").ifBlank { null } ?: JSONObject.NULL))
                 }
                 "promptack" -> ok("acked" to ackPendingPrompt(args.optString("id"), args.optBoolean("sent", true)))
+                // 页面真实作答结果回传：转给 HUD，成功才清空输入，失败如实提示。
+                "answerack" -> {
+                    instance?.controller?.onAnswerAck(args.optString("id"), args.optBoolean("ok", false))
+                    ok("acked" to true)
+                }
                 else -> fail(
                     "UNSUPPORTED_OPERATION",
-                    "不支持的悬浮窗操作：$op（支持 show/hide/status/progress/send/permission/pendingprompt/promptack）",
+                    "不支持的悬浮窗操作：$op（支持 show/hide/toggle/expand/collapse/status/state/progress/send/notify/clearNotice/events/capabilities/permission/pendingprompt/promptack）",
                 )
             }
         } catch (e: Exception) {
@@ -329,6 +376,124 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
         }
 
         fun show(context: Context): JSONObject = show(context, markEnabled = true)
+
+        /** 插件 API：悬浮窗是否已展开；展开会先确保服务运行。 */
+        fun setExpanded(context: Context, expanded: Boolean): JSONObject {
+            if (expanded && !running) {
+                val shown = show(context)
+                if (!shown.optBoolean("ok")) return shown
+            }
+            if (!running || instance == null) return fail("NOT_RUNNING", "悬浮窗未运行，无法${if (expanded) "展开" else "收起"}")
+            val controller = instance?.controller
+                ?: return fail("NOT_RUNNING", "悬浮窗控制器未就绪")
+            controller.setExpanded(expanded)
+            return ok(
+                "expanded" to expanded,
+                "collapsed" to !controller.expanded,
+                "visible" to windowAttached,
+            )
+        }
+
+        /** 插件 API：未运行时显示；已运行时在折叠/展开之间切换。 */
+        fun toggle(context: Context): JSONObject {
+            if (!running || instance == null) {
+                val shown = show(context)
+                if (!shown.optBoolean("ok")) return shown
+                return ok(
+                    "visible" to true,
+                    "expanded" to false,
+                    "collapsed" to true,
+                    "wasRunning" to false,
+                )
+            }
+            val controller = instance?.controller
+                ?: return fail("NOT_RUNNING", "悬浮窗控制器未就绪")
+            val targetExpanded = !controller.expanded
+            controller.setExpanded(targetExpanded)
+            return ok(
+                "visible" to windowAttached,
+                "expanded" to targetExpanded,
+                "collapsed" to !controller.expanded,
+                "wasRunning" to true,
+            )
+        }
+
+        /**
+         * 插件/悬浮窗 API：对当前待确认卡片作答。
+         * payload: {id:string, index:int}。真正点击发生在页面里（DSH 主对话的卡片），
+         * 这里只负责把动作送到页面；页面没接住时如实返回失败。
+         */
+        fun respond(context: Context, args: JSONObject): JSONObject {
+            val id = args.optString("id").trim()
+            if (id.isEmpty()) return fail("INVALID_ARGUMENT", "id 不能为空")
+            val index = args.optInt("index", -1)
+            if (index < 0) return fail("INVALID_ARGUMENT", "index 必须是非负整数")
+            if (pageWaker == null) {
+                return fail("PAGE_UNAVAILABLE", "页面未就绪，无法提交确认；请回到 App 内处理该确认")
+            }
+            val service = instance ?: return fail("NOT_RUNNING", "悬浮窗服务未运行")
+            service.respondToPrompt(id, index)
+            return ok("responded" to true, "id" to id, "index" to index)
+        }
+
+        /**
+         * 回答区提交：payload {id, labels?, text?}。
+         * labels 是用 \u0001 分隔的选项文本（多选时多个，单选时一个）。
+         */
+        fun answer(context: Context, args: JSONObject): JSONObject {
+            val id = args.optString("id").trim()
+            if (id.isEmpty()) return fail("INVALID_ARGUMENT", "id 不能为空")
+            val labels = args.optString("labels")
+            val text = args.optString("text")
+            if (labels.isBlank() && text.isBlank()) {
+                return fail("INVALID_ARGUMENT", "至少要选择一个选项或输入文本")
+            }
+            if (pageWaker == null) {
+                return fail("PAGE_UNAVAILABLE", "页面未就绪，无法提交回答；请回到 App 内处理")
+            }
+            val service = instance ?: return fail("NOT_RUNNING", "悬浮窗服务未运行")
+            service.answerInPrompt(id, labels, text)
+            return ok("answered" to true, "id" to id)
+        }
+
+        /** 插件 API：在 HUD 底部状态行显示一条临时提示（默认 4 秒，最长 60 秒）。 */
+        fun notify(context: Context, args: JSONObject): JSONObject {
+            val text = args.optString("text").ifBlank { args.optString("message") }.trim()
+            if (text.isEmpty()) return fail("INVALID_ARGUMENT", "text 不能为空；清空提示请调用 clearNotice")
+            val ttl = args.optLong("ttlMs", 4_000L)
+            FloatSessionState.setPluginNotice(text, ttl)
+            refreshNow()
+            return ok("shown" to true, "text" to text, "ttlMs" to ttl.coerceIn(500L, 60_000L))
+        }
+
+        /** 插件 API 自描述：让插件在运行时发现可调用的方法、事件与 JS 入口。 */
+        fun capabilities(): JSONObject = ok(
+            "name" to "DSH Float Window",
+            "apiVersion" to 1,
+            "rpc" to org.json.JSONArray(listOf(
+                "floatwindow.capabilities", "floatwindow.show", "floatwindow.hide",
+                "floatwindow.toggle", "floatwindow.expand", "floatwindow.collapse",
+                "floatwindow.status", "floatwindow.state", "floatwindow.progress",
+                "floatwindow.send", "floatwindow.notify", "floatwindow.clearNotice",
+                "floatwindow.events", "floatwindow.permission",
+            )),
+            "events" to org.json.JSONArray(listOf(
+                "attached", "detached", "shown", "hidden", "expanded", "collapsed",
+                "session", "send", "send-failed", "notice",
+            )),
+            "js" to "window.DSHFloatWindow",
+            "methods" to JSONObject()
+                .put("show", "显示悬浮窗（后台生效）")
+                .put("hide", "关闭悬浮窗并停止服务")
+                .put("toggle", "显示或在折叠/展开间切换")
+                .put("expand", "展开对话面板")
+                .put("collapse", "收起为 App 图标")
+                .put("status", "读取 running/visible/collapsed/sessionId 等状态")
+                .put("send", "{text} 向当前会话发送消息（与窗内输入同通道）")
+                .put("notify", "{text, ttlMs?} 在 HUD 状态行显示临时提示")
+                .put("events", "{since?} 读取 seq 之后的窗口事件，可配合轮询订阅")
+                .put("permission", "{request?} 查询/跳转悬浮窗权限"),
+        )
 
         private fun show(context: Context, markEnabled: Boolean): JSONObject {
             if (markEnabled) markUserEnabled()
@@ -343,7 +508,9 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
                 ).put("permissionGranted", false).put("visible", false)
             }
             permissionMissing = false
-            markUserEnabled()
+            // 尊重 markEnabled：生命周期自动恢复（markEnabled=false）不得清除用户的关闭意愿，
+            // 否则用户手动 hide 后一切后台又自动弹回来。
+            if (markEnabled) markUserEnabled()
             if (running && instance != null) {
                 return ok("visible" to true, "alreadyRunning" to true, "permissionGranted" to true)
             }
@@ -362,6 +529,7 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
                 return fail("START_TIMEOUT", "悬浮窗服务未在 4 秒内进入运行态；请查看 logcat $TAG")
                     .put("visible", false)
             }
+            FloatSessionState.emitEvent("shown")
             return ok("visible" to true, "alreadyRunning" to false, "permissionGranted" to true)
         }
 
@@ -384,6 +552,7 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
                 return fail("STOP_TIMEOUT", "悬浮窗服务未在 4 秒内停止；请查看 logcat $TAG")
                     .put("visible", true)
             }
+            FloatSessionState.emitEvent("hidden")
             return ok("visible" to false, "alreadyStopped" to false)
         }
 
@@ -393,7 +562,10 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
                 "running" to running,
                 "visible" to (instance != null && windowAttached),
                 "permissionGranted" to Settings.canDrawOverlays(ctx),
-                "collapsed" to (instance?.controller?.collapsed ?: true),
+                "collapsed" to (instance?.controller?.expanded != true),
+                "apiVersion" to 1,
+                "revision" to FloatSessionState.currentEventSeq(),
+                "notice" to (FloatSessionState.pluginNotice() ?: JSONObject.NULL),
                 "lastProgress" to FloatSessionState.lastProgress,
                 "lastStatus" to FloatSessionState.lastStatus,
                 "sessionId" to (FloatSessionState.lastSessionId ?: JSONObject.NULL),
@@ -425,13 +597,20 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
                 // preview：Worker 会话与 Kotlin 引擎是两份存储，直接调用 session.prompt
                 // 会写进错误会话。把消息排队，由页面脚本从 Worker 通道取走并提交。
                 FloatSessionState.putPendingPrompt(text, sid)
+                FloatSessionState.emitEvent(
+                    "send",
+                    JSONObject().put("text", text).put("queued", true)
+                        .put("sessionId", sid ?: JSONObject.NULL),
+                )
                 refreshNow()
                 pageWaker?.invoke("if(window.__DSH_FLOAT_PULSE__){try{window.__DSH_FLOAT_PULSE__()}catch(e){}}")
                 return ok("sent" to true, "queued" to true,
                     "sessionId" to (sid ?: JSONObject.NULL), "text" to text)
             }
             if (sid.isNullOrBlank()) {
-                return fail("NO_SESSION", "没有可用会话；请先在 DSH 页面新建会话后再发送")
+                val failResult = fail("NO_SESSION", "没有可用会话；请先在 DSH 页面新建会话后再发送")
+                FloatSessionState.emitEvent("send-failed", JSONObject().put("text", text).put("error", "NO_SESSION"))
+                return failResult
             }
             val content = org.json.JSONArray().put(JSONObject().put("type", "text").put("text", text))
             val payload = JSONObject()
@@ -441,10 +620,18 @@ class FloatWindowService : Service(), FloatOverlayController.Host {
             val (okValue, value) = FloatHostRpc.call(context, "session.prompt", payload)
             val accepted = okValue && value.optBoolean("accepted")
             return if (accepted) {
+                FloatSessionState.emitEvent(
+                    "send",
+                    JSONObject().put("text", text).put("queued", false).put("sessionId", sid),
+                )
                 ok("sent" to true, "sessionId" to sid, "text" to text)
             } else {
-                fail("SEND_FAILED", value.optString("error", "会话未接受消息"))
-                    .put("sessionId", sid)
+                val errorText = value.optString("error", "会话未接受消息")
+                FloatSessionState.emitEvent(
+                    "send-failed",
+                    JSONObject().put("text", text).put("error", errorText).put("sessionId", sid),
+                )
+                fail("SEND_FAILED", errorText).put("sessionId", sid)
             }
         }
 

@@ -795,7 +795,13 @@ class LocalDshHost(private val context: Context) {
             }
         }
         val stream = opened ?: return null
-        val bytes = stream.use { it.readBytes() }
+        val raw = stream.use { it.readBytes() }
+        // 逐字流式透传：给 preview Worker 顶部拼接 LLM 增量旁路脚本（资产文件本身不变）。
+        val bytes = if (actual.contains("/preview/worker-") && actual.endsWith(".js")) {
+            WorkerLiveDeltaPreamble.bytes + raw
+        } else {
+            raw
+        }
         val entry = CachedAsset(bytes, mimeOf(actual))
         if (large) {
             if (bytes.size <= MAX_LARGE_ASSET_BYTES) {
@@ -1138,15 +1144,25 @@ class LocalDshHost(private val context: Context) {
                 "host", "connection", "content-length", "transfer-encoding", "accept-encoding",
                 "proxy-connection", "keep-alive", "upgrade", "te", "trailer",
             )
+            // 浏览器/Worker 的 fetch 禁止设置 User-Agent（会被静默丢弃），WorkBuddy 上游
+            // 又按 UA 校验客户端身份（例如 /v3/config 报 get coding copilot version error）。
+            // Worker 侧包装器把原本的 UA 放进 X-Dsh-Upstream-UA，这里还原成真正的 User-Agent。
+            var upstreamUa: String? = null
             lines.drop(1).forEach { line ->
                 val i = line.indexOf(':')
                 if (i <= 0) return@forEach
                 val name = line.substring(0, i).trim()
                 val value = line.substring(i + 1).trim()
+                if (name.equals("X-Dsh-Upstream-UA", ignoreCase = true)) {
+                    upstreamUa = value
+                    return@forEach
+                }
+                if (name.equals("user-agent", ignoreCase = true)) return@forEach
                 if (name.lowercase() !in hopByHop && value.isNotEmpty()) {
                     conn.setRequestProperty(name, value)
                 }
             }
+            if (!upstreamUa.isNullOrEmpty()) conn.setRequestProperty("User-Agent", upstreamUa)
             if (target.method in setOf("POST", "PUT", "PATCH")) {
                 conn.doOutput = true
                 conn.outputStream.use { it.write(bodyBytes) }
@@ -1185,15 +1201,23 @@ class LocalDshHost(private val context: Context) {
                 "host", "connection", "content-length", "transfer-encoding", "accept-encoding",
                 "proxy-connection", "keep-alive", "upgrade", "te", "trailer",
             )
+            // 同 serveProxy：还原被 Worker fetch 丢弃的 User-Agent。
+            var upstreamUa: String? = null
             lines.drop(1).forEach { line ->
                 val i = line.indexOf(':')
                 if (i <= 0) return@forEach
                 val name = line.substring(0, i).trim()
                 val value = line.substring(i + 1).trim()
+                if (name.equals("X-Dsh-Upstream-UA", ignoreCase = true)) {
+                    upstreamUa = value
+                    return@forEach
+                }
+                if (name.equals("user-agent", ignoreCase = true)) return@forEach
                 if (name.lowercase() !in hopByHop && value.isNotEmpty()) {
                     conn!!.setRequestProperty(name, value)
                 }
             }
+            if (!upstreamUa.isNullOrEmpty()) conn!!.setRequestProperty("User-Agent", upstreamUa)
             if (target.method in setOf("POST", "PUT", "PATCH")) {
                 conn!!.doOutput = true
                 conn!!.outputStream.use { it.write(bodyBytes) }
@@ -1246,6 +1270,69 @@ class LocalDshHost(private val context: Context) {
     // ---- preview VFS 持久化：JS 侧以 base64 整文件镜像，Kotlin 只做安全文件路由 ----
 
     private fun vfsOverlayRoot(): File = File(context.filesDir, "preview-vfs-overlay")
+
+    /** 设备 shell 可见的附件镜像根：external files 对 app-uid 与 adb shell 都可见。 */
+    private fun attachmentsMirrorRoot(): File? {
+        val base = runCatching { context.getExternalFilesDir(null) }.getOrNull() ?: return null
+        return File(base, ".dsh-attachments")
+    }
+
+    /** 把 overlay 中 home/attachments/<rel> 的单文件同步到设备可见镜像（失败不影响 VFS 保存）。 */
+    private fun mirrorAttachmentFromOverlay(overlayFile: File) {
+        try {
+            val root = vfsOverlayRoot()
+            val rel = overlayFile.relativeTo(root).path.replace(File.separatorChar, '/')
+            val prefix = "home/attachments/"
+            if (!rel.startsWith(prefix)) return
+            val mirror = attachmentsMirrorRoot() ?: return
+            val mirrorCanonical = mirror.canonicalPath
+            val dst = File(mirror, rel.removePrefix(prefix))
+            if (!dst.canonicalPath.startsWith(mirrorCanonical + File.separator)) return
+            dst.parentFile?.mkdirs()
+            overlayFile.copyTo(dst, overwrite = true)
+            dst.setLastModified(overlayFile.lastModified())
+        } catch (e: Exception) {
+            Log.w("LocalDshHost", "mirror attachment failed: ${e.message}")
+        }
+    }
+
+    private fun removeMirroredAttachment(path: String) {
+        try {
+            val prefix = "home/attachments/"
+            if (!path.startsWith(prefix)) return
+            val mirror = attachmentsMirrorRoot() ?: return
+            val dst = File(mirror, path.removePrefix(prefix))
+            if (!dst.canonicalPath.startsWith(mirror.canonicalPath + File.separator)) return
+            if (dst.exists()) dst.delete()
+        } catch (_: Exception) {}
+    }
+
+    /** 启动恢复时把已有附件补到镜像目录（已存在且大小一致则跳过）。 */
+    private fun syncAttachmentsToMirror() {
+        try {
+            val attachments = File(vfsOverlayRoot(), "home/attachments")
+            if (!attachments.isDirectory) return
+            val mirror = attachmentsMirrorRoot() ?: return
+            val mirrorCanonical = mirror.canonicalPath
+            attachments.walkTopDown().forEach { file ->
+                if (!file.isFile) return@forEach
+                val rel = file.relativeTo(attachments).path.replace(File.separatorChar, '/')
+                val dst = File(mirror, rel)
+                if (!dst.canonicalPath.startsWith(mirrorCanonical + File.separator)) return@forEach
+                if (!dst.isFile || dst.length() != file.length()) {
+                    try {
+                        dst.parentFile?.mkdirs()
+                        file.copyTo(dst, overwrite = true)
+                        dst.setLastModified(file.lastModified())
+                    } catch (e: Exception) {
+                        Log.w("LocalDshHost", "sync attachment failed: $rel: ${e.message}")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("LocalDshHost", "sync attachments failed: ${e.message}")
+        }
+    }
 
     /** 只接受 home 与 workspace 两个首段的相对路径；拒绝绝对、穿越、空段与 NUL。 */
     private fun validatedVfsPath(raw: String): String? {
@@ -1311,6 +1398,7 @@ class LocalDshHost(private val context: Context) {
                 }
                 if (item.optBoolean("remove")) {
                     if (target.exists() && !target.delete()) return vfsSaveError(socket, "delete failed")
+                    removeMirroredAttachment(path)
                     var parent = target.parentFile
                     while (parent != null && parent != vfsOverlayRoot() && parent.list()?.isEmpty() == true) {
                         if (!parent.delete()) break
@@ -1340,6 +1428,7 @@ class LocalDshHost(private val context: Context) {
                             tmp.delete()
                             return vfsSaveError(socket, "rename failed")
                         }
+                        if (path.startsWith("home/attachments/")) mirrorAttachmentFromOverlay(target)
                     } catch (_: Exception) {
                         try { tmp.delete() } catch (_: Exception) {}
                         return vfsSaveError(socket, "write failed")
@@ -1357,6 +1446,8 @@ class LocalDshHost(private val context: Context) {
     }
 
     private fun serveVfsManifest(socket: Socket) {
+        // 保持 /dsh/home/attachments 的设备镜像与 overlay 一致，供设备 shell 直接读取。
+        syncAttachmentsToMirror()
         val list = org.json.JSONArray()
         val root = vfsOverlayRoot()
         if (root.isDirectory) {

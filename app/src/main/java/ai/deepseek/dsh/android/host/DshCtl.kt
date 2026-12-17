@@ -409,13 +409,27 @@ class DshCtl(
             }
             "show", "start", "open" -> bridgeResult(bridge.show(context), "悬浮窗已开启")
             "hide", "close", "stop" -> bridgeResult(bridge.hide(context), "悬浮窗已关闭")
+            "toggle" -> bridgeResult(bridge.toggle(context), "悬浮窗已切换")
+            "expand" -> bridgeResult(bridge.setExpanded(context, true), "悬浮窗已展开")
+            "collapse" -> bridgeResult(bridge.setExpanded(context, false), "悬浮窗已收起")
+            "capabilities", "api" -> bridge.capabilities().toString(2)
+            "events" -> {
+                val since = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+                bridge.call(context, "events", JSONObject().put("since", since)).toString(2)
+            }
+            "notify", "notice" -> {
+                val text = parts.drop(3).joinToString(" ").trim()
+                if (text.isEmpty()) "用法：dshctl float notify <提示文本>"
+                else bridgeResult(bridge.notify(context, JSONObject().put("text", text)), "提示已显示")
+            }
+            "clearnotice", "clearnotify" -> bridgeResult(bridge.call(context, "clearNotice", JSONObject()), "提示已清除")
             "progress" -> bridgeResult(bridge.progress(context), "")
             "send", "prompt" -> {
                 val text = parts.drop(3).joinToString(" ").trim()
                 if (text.isEmpty()) "用法：dshctl float send <消息文本>"
                 else bridgeResult(bridge.send(context, JSONObject().put("text", text)), "已发送消息")
             }
-            else -> "用法：dshctl float status|permission [request]|show|hide|progress|send <文本>"
+            else -> "用法：dshctl float status|permission [request]|show|hide|toggle|expand|collapse|progress|send <文本>|notify <文本>|events [since]|capabilities"
         }
     }
 
@@ -459,8 +473,9 @@ class DshCtl(
        key: accessibility, deviceAdmin, storage, notifications, camera,
             microphone, overlay, installUnknown, wirelessAdb, developerOptions
   dshctl notify <文本>                    发送一条用户可见通知（需通知权限）
-  dshctl float status|show|hide|progress|send <文本>
-        dshctl float permission [request]  查看/请求悬浮窗权限；show 前检查真实授权状态
+  dshctl float status|show|hide|toggle|expand|collapse|progress|send <文本>
+       dshctl float permission [request]  查看/请求悬浮窗权限；show 前检查真实授权状态
+       dshctl float notify <文本>|events [since]|capabilities  插件 API：提示/事件/能力
    dshctl perm preset [get|list]          只读查看权限预设 strict|standard|permissive
   dshctl perm preset set <preset>        切换预设（需确认；审批策略 + 沙箱基线，对所有会话生效）
   dshctl admin status|activate           设备管理员状态 / 拉起激活页（activate 需确认）
